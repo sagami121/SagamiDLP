@@ -689,6 +689,7 @@ impl DownloaderApp {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default()
         };
+        let elapsed_text = format!("所要時間: {}", format_elapsed(output.elapsed));
         let path = output.path;
         div()
             .flex()
@@ -703,9 +704,17 @@ impl DownloaderApp {
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .child(status_dot(GREEN))
-                    .child(div().text_sm().child(title)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(status_dot(GREEN))
+                            .child(div().text_sm().child(title)),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(elapsed_text)),
             )
             .child(
                 div()

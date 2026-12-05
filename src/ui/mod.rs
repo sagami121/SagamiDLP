@@ -1,6 +1,6 @@
 use gpui::{
-    ClickEvent, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Window, div, prelude::*, px,
-    rgb,
+    ClickEvent, ClipboardItem, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Window, div,
+    prelude::*, px, rgb,
 };
 use sagami_youtube_downloader::{
     config::{AppConfig, FilenameTemplate, HistoryEntry, OutputFormat},
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{self, TryRecvError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod components;
@@ -51,6 +51,110 @@ enum InputField {
     TrimEnd,
     Folder,
     PlaylistSearch,
+}
+
+const MAX_INPUT_HISTORY: usize = 100;
+
+struct InputFocusHandles {
+    url: FocusHandle,
+    trim_start: FocusHandle,
+    trim_end: FocusHandle,
+    folder: FocusHandle,
+    playlist_search: FocusHandle,
+}
+
+impl InputFocusHandles {
+    fn new(cx: &mut Context<DownloaderApp>) -> Self {
+        Self {
+            url: cx.focus_handle(),
+            trim_start: cx.focus_handle(),
+            trim_end: cx.focus_handle(),
+            folder: cx.focus_handle(),
+            playlist_search: cx.focus_handle(),
+        }
+    }
+
+    fn get(&self, field: InputField) -> &FocusHandle {
+        match field {
+            InputField::Url => &self.url,
+            InputField::TrimStart => &self.trim_start,
+            InputField::TrimEnd => &self.trim_end,
+            InputField::Folder => &self.folder,
+            InputField::PlaylistSearch => &self.playlist_search,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InputSnapshot {
+    text: String,
+    cursor: usize,
+}
+
+#[derive(Default)]
+struct InputHistory {
+    undo: Vec<InputSnapshot>,
+    redo: Vec<InputSnapshot>,
+}
+
+impl InputHistory {
+    fn record(&mut self, text: &str, cursor: usize) {
+        if self
+            .undo
+            .last()
+            .is_some_and(|last| last.text == text && last.cursor == cursor)
+        {
+            self.redo.clear();
+            return;
+        }
+        self.undo.push(InputSnapshot {
+            text: text.to_owned(),
+            cursor,
+        });
+        if self.undo.len() > MAX_INPUT_HISTORY {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn undo(&mut self, current_text: &str, current_cursor: usize) -> Option<InputSnapshot> {
+        let prev = self.undo.pop()?;
+        self.redo.push(InputSnapshot {
+            text: current_text.to_owned(),
+            cursor: current_cursor,
+        });
+        Some(prev)
+    }
+
+    fn redo(&mut self, current_text: &str, current_cursor: usize) -> Option<InputSnapshot> {
+        let next = self.redo.pop()?;
+        self.undo.push(InputSnapshot {
+            text: current_text.to_owned(),
+            cursor: current_cursor,
+        });
+        Some(next)
+    }
+}
+
+#[derive(Default)]
+struct InputHistories {
+    url: InputHistory,
+    trim_start: InputHistory,
+    trim_end: InputHistory,
+    folder: InputHistory,
+    playlist_search: InputHistory,
+}
+
+impl InputHistories {
+    fn get_mut(&mut self, field: InputField) -> &mut InputHistory {
+        match field {
+            InputField::Url => &mut self.url,
+            InputField::TrimStart => &mut self.trim_start,
+            InputField::TrimEnd => &mut self.trim_end,
+            InputField::Folder => &mut self.folder,
+            InputField::PlaylistSearch => &mut self.playlist_search,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,6 +240,7 @@ pub(super) struct LastDownloadOutput {
     pub(super) path: PathBuf,
     pub(super) is_collection: bool,
     pub(super) count: usize,
+    pub(super) elapsed: Duration,
 }
 
 impl Clone for LastDownloadOutput {
@@ -144,12 +249,14 @@ impl Clone for LastDownloadOutput {
             path: self.path.clone(),
             is_collection: self.is_collection,
             count: self.count,
+            elapsed: self.elapsed,
         }
     }
 }
 
 pub struct DownloaderApp {
-    focus_handle: FocusHandle,
+    input_focus_handles: InputFocusHandles,
+    input_histories: InputHistories,
     config: AppConfig,
     url: String,
     trim_start: String,
@@ -183,6 +290,7 @@ pub struct DownloaderApp {
     error_detail: Option<String>,
     last_output: Option<LastDownloadOutput>,
     active_download_is_collection: bool,
+    download_started_at: Option<Instant>,
     running_download: Option<RunningDownload>,
 }
 
@@ -190,7 +298,8 @@ impl DownloaderApp {
     pub fn new(cx: &mut Context<Self>, config: AppConfig) -> Self {
         let binaries_ready = downloader::binaries_ready();
         Self {
-            focus_handle: cx.focus_handle(),
+            input_focus_handles: InputFocusHandles::new(cx),
+            input_histories: InputHistories::default(),
             url: String::new(),
             trim_start: config.trim_start.clone(),
             trim_end: config.trim_end.clone(),
@@ -228,6 +337,7 @@ impl DownloaderApp {
             error_detail: None,
             last_output: None,
             active_download_is_collection: false,
+            download_started_at: None,
             running_download: None,
         }
     }
@@ -263,14 +373,68 @@ impl DownloaderApp {
         order
     }
 
-    fn focus_input(&mut self, field: InputField, cx: &mut Context<Self>) {
+    fn persist_if_needed(&mut self, field: InputField) {
+        if matches!(
+            field,
+            InputField::TrimStart | InputField::TrimEnd | InputField::Folder
+        ) {
+            self.persist_settings();
+        }
+    }
+
+    fn record_undo(&mut self, field: InputField) {
+        let text = self.field_value(field).to_owned();
+        let cursor = self.cursor.min(text.len());
+        self.input_histories.get_mut(field).record(&text, cursor);
+    }
+
+    fn apply_snapshot(&mut self, field: InputField, snapshot: InputSnapshot, cx: &mut Context<Self>) {
+        let cursor = snapshot.cursor.min(snapshot.text.len());
+        *self.field_value_mut(field) = snapshot.text;
+        self.cursor = cursor;
+        self.selecting_all = false;
+        self.persist_if_needed(field);
+        cx.notify();
+    }
+
+    fn undo_input(&mut self, field: InputField, cx: &mut Context<Self>) {
+        let current_text = self.field_value(field).to_owned();
+        let current_cursor = self.cursor.min(current_text.len());
+        if let Some(prev) = self
+            .input_histories
+            .get_mut(field)
+            .undo(&current_text, current_cursor)
+        {
+            self.apply_snapshot(field, prev, cx);
+        }
+    }
+
+    fn redo_input(&mut self, field: InputField, cx: &mut Context<Self>) {
+        let current_text = self.field_value(field).to_owned();
+        let current_cursor = self.cursor.min(current_text.len());
+        if let Some(next) = self
+            .input_histories
+            .get_mut(field)
+            .redo(&current_text, current_cursor)
+        {
+            self.apply_snapshot(field, next, cx);
+        }
+    }
+
+    fn focus_input(&mut self, field: InputField, window: &mut Window, cx: &mut Context<Self>) {
         self.active_input = Some(field);
         self.cursor = self.field_value(field).len();
         self.selecting_all = false;
+        window.focus(self.input_focus_handles.get(field));
         cx.notify();
     }
 
     fn type_into(&mut self, field: InputField, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() && !(self.selecting_all && !self.field_value(field).is_empty()) {
+            self.selecting_all = false;
+            return;
+        }
+        self.record_undo(field);
         let selecting_all = self.selecting_all;
         let mut cursor = self.cursor;
         self.selecting_all = false;
@@ -285,12 +449,7 @@ impl DownloaderApp {
         }
         value.insert_str(cursor, text);
         self.cursor = cursor + text.len();
-        if matches!(
-            field,
-            InputField::TrimStart | InputField::TrimEnd | InputField::Folder
-        ) {
-            self.persist_settings();
-        }
+        self.persist_if_needed(field);
         cx.notify();
     }
 
@@ -301,16 +460,53 @@ impl DownloaderApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_input != Some(field) {
+            return;
+        }
+
         let key = event.keystroke.key.as_str();
-        if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("a") {
+        let ctrl_only = event.keystroke.modifiers.control && !event.keystroke.modifiers.alt;
+        if ctrl_only && key.eq_ignore_ascii_case("a") {
             self.selecting_all = true;
             cx.notify();
             return;
         }
-        if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("v") {
+        if ctrl_only && key.eq_ignore_ascii_case("c") {
+            let value = self.field_value(field);
+            if self.selecting_all || !value.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
+            }
+            return;
+        }
+        if ctrl_only && key.eq_ignore_ascii_case("x") {
+            let value = self.field_value(field);
+            if self.selecting_all && !value.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
+                self.record_undo(field);
+                self.field_value_mut(field).clear();
+                self.cursor = 0;
+                self.selecting_all = false;
+                self.persist_if_needed(field);
+                cx.notify();
+            }
+            return;
+        }
+        if ctrl_only && key.eq_ignore_ascii_case("v") {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 self.type_into(field, &text.replace(['\r', '\n'], " "), cx);
             }
+            return;
+        }
+        if ctrl_only && key.eq_ignore_ascii_case("z") {
+            if event.keystroke.modifiers.shift {
+                self.redo_input(field, cx);
+            } else {
+                self.undo_input(field, cx);
+            }
+            return;
+        }
+        if ctrl_only && key.eq_ignore_ascii_case("y") {
+            self.redo_input(field, cx);
             return;
         }
 
@@ -328,11 +524,19 @@ impl DownloaderApp {
             "tab" => {
                 let order = self.field_order();
                 let position = order.iter().position(|item| *item == field).unwrap_or(0);
-                self.focus_input(order[(position + 1) % order.len()], cx);
+                self.focus_input(order[(position + 1) % order.len()], window, cx);
             }
             "backspace" => {
                 let selecting_all = self.selecting_all;
                 let mut cursor = self.cursor;
+                let can_delete = if selecting_all {
+                    !self.field_value(field).is_empty()
+                } else {
+                    cursor > 0 && !self.field_value(field).is_empty()
+                };
+                if can_delete {
+                    self.record_undo(field);
+                }
                 self.selecting_all = false;
                 let value = self.field_value_mut(field);
                 if selecting_all {
@@ -347,17 +551,20 @@ impl DownloaderApp {
                     cursor = start;
                 }
                 self.cursor = cursor;
-                if matches!(
-                    field,
-                    InputField::TrimStart | InputField::TrimEnd | InputField::Folder
-                ) {
-                    self.persist_settings();
-                }
+                self.persist_if_needed(field);
                 cx.notify();
             }
             "delete" => {
                 let selecting_all = self.selecting_all;
                 let cursor = self.cursor;
+                let can_delete = if selecting_all {
+                    !self.field_value(field).is_empty()
+                } else {
+                    cursor < self.field_value(field).len()
+                };
+                if can_delete {
+                    self.record_undo(field);
+                }
                 self.selecting_all = false;
                 let value = self.field_value_mut(field);
                 if selecting_all {
@@ -367,12 +574,7 @@ impl DownloaderApp {
                     let end = cursor + value[cursor..].chars().next().map_or(0, char::len_utf8);
                     value.replace_range(cursor..end, "");
                 }
-                if matches!(
-                    field,
-                    InputField::TrimStart | InputField::TrimEnd | InputField::Folder
-                ) {
-                    self.persist_settings();
-                }
+                self.persist_if_needed(field);
                 cx.notify();
             }
             "left" => {
@@ -483,8 +685,10 @@ impl DownloaderApp {
             .whitespace_nowrap()
             .cursor_text()
             .when(enabled, |this| {
-                this.track_focus(&self.focus_handle)
-                    .on_click(cx.listener(move |this, _, _, cx| this.focus_input(field, cx)))
+                this.track_focus(self.input_focus_handles.get(field))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_input(field, window, cx)
+                    }))
                     .on_key_down(cx.listener(move |this, event, window, cx| {
                         this.handle_key(field, event, window, cx)
                     }))
@@ -494,11 +698,18 @@ impl DownloaderApp {
 
     // ---------- ボタン操作 ----------
 
-    fn paste_url(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn paste_url(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         match cx.read_from_clipboard().and_then(|item| item.text()) {
             Some(url) => {
-                self.url = url.trim().to_owned();
+                let pasted = url.trim().to_owned();
+                if pasted != self.url {
+                    self.record_undo(InputField::Url);
+                }
+                self.url = pasted;
                 self.cursor = self.url.len();
+                self.active_input = Some(InputField::Url);
+                self.selecting_all = false;
+                window.focus(self.input_focus_handles.get(InputField::Url));
                 self.status = "URLを貼り付けました".to_owned();
                 self.status_is_error = false;
             }
@@ -511,8 +722,12 @@ impl DownloaderApp {
     }
 
     fn clear_url(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.url.is_empty() {
+            self.record_undo(InputField::Url);
+        }
         self.url.clear();
         self.cursor = 0;
+        self.selecting_all = false;
         cx.notify();
     }
 
@@ -835,6 +1050,7 @@ impl DownloaderApp {
 
         self.downloading = true;
         self.active_download_is_collection = is_collection;
+        self.download_started_at = Some(Instant::now());
         self.progress_info = None;
         self.last_output = None;
         self.error_detail = None;
@@ -857,6 +1073,7 @@ impl DownloaderApp {
                         let update = this.update(cx, |this, cx| {
                             this.downloading = false;
                             this.running_download = None;
+                            this.download_started_at = None;
                             this.set_error("ダウンロード処理が予期せず終了しました", cx);
                         });
                         if let Err(error) = update {
@@ -885,13 +1102,22 @@ impl DownloaderApp {
                 self.downloading = false;
                 self.running_download = None;
                 self.progress_info = None;
+                let elapsed = self
+                    .download_started_at
+                    .take()
+                    .map(|started| started.elapsed())
+                    .unwrap_or_default();
                 match result {
                     Ok(summary) => {
                         let is_collection = self.active_download_is_collection;
+                        let elapsed_text = format_elapsed(elapsed);
                         self.status = if is_collection {
-                            format!("{}件の動画をダウンロードしました", summary.count)
+                            format!(
+                                "{}件の動画をダウンロードしました（{}）",
+                                summary.count, elapsed_text
+                            )
                         } else {
-                            "ダウンロードが完了しました".to_owned()
+                            format!("ダウンロードが完了しました（{}）", elapsed_text)
                         };
                         self.status_is_error = false;
                         self.push_history(&summary.path);
@@ -899,6 +1125,7 @@ impl DownloaderApp {
                             path: summary.path,
                             is_collection,
                             count: summary.count,
+                            elapsed,
                         });
                     }
                     Err(AppError::Cancelled) => {
@@ -1393,6 +1620,20 @@ fn fps_value(value: &str) -> &str {
     value.strip_suffix(" fps").unwrap_or(value)
 }
 
+pub(super) fn format_elapsed(duration: Duration) -> String {
+    let total_secs = duration.as_secs();
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}時間{mins}分{secs}秒")
+    } else if mins > 0 {
+        format!("{mins}分{secs}秒")
+    } else {
+        format!("{secs}秒")
+    }
+}
+
 /// ファイルマネージャでフォルダを開く。`select` が true ならファイルを選択状態で表示する。
 fn open_in_file_manager(path: &Path, select: bool) -> std::io::Result<std::process::Child> {
     #[cfg(windows)]
@@ -1428,5 +1669,86 @@ fn open_in_file_manager(path: &Path, select: bool) -> std::io::Result<std::proce
             path
         };
         Command::new("xdg-open").arg(target).spawn()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InputHistory, InputSnapshot, MAX_INPUT_HISTORY, format_elapsed};
+    use std::time::Duration;
+
+    #[test]
+    fn undo_and_redo_restore_text_and_cursor() {
+        let mut history = InputHistory::default();
+        history.record("", 0);
+        history.record("https://example.com", 19);
+
+        let undone = history.undo("https://example.com/watch", 25);
+        assert_eq!(
+            undone,
+            Some(InputSnapshot {
+                text: "https://example.com".to_owned(),
+                cursor: 19,
+            })
+        );
+
+        let undone_again = history.undo("https://example.com", 19);
+        assert_eq!(
+            undone_again,
+            Some(InputSnapshot {
+                text: String::new(),
+                cursor: 0,
+            })
+        );
+        assert_eq!(history.undo("", 0), None);
+
+        let redone = history.redo("", 0);
+        assert_eq!(
+            redone,
+            Some(InputSnapshot {
+                text: "https://example.com".to_owned(),
+                cursor: 19,
+            })
+        );
+
+        let redone_again = history.redo("https://example.com", 19);
+        assert_eq!(
+            redone_again,
+            Some(InputSnapshot {
+                text: "https://example.com/watch".to_owned(),
+                cursor: 25,
+            })
+        );
+        assert_eq!(history.redo("https://example.com/watch", 25), None);
+    }
+
+    #[test]
+    fn recording_new_edit_clears_redo_and_caps_history() {
+        let mut history = InputHistory::default();
+        for index in 0..=MAX_INPUT_HISTORY + 10 {
+            history.record(&format!("v{index}"), index);
+        }
+
+        let mut count = 0;
+        let mut current = "latest".to_owned();
+        let mut cursor = current.len();
+        while let Some(prev) = history.undo(&current, cursor) {
+            current = prev.text;
+            cursor = prev.cursor;
+            count += 1;
+        }
+        assert_eq!(count, MAX_INPUT_HISTORY);
+
+        history.record("new-edit", 8);
+        assert_eq!(history.redo("after-edit", 10), None);
+    }
+
+    #[test]
+    fn formats_elapsed_duration_in_japanese() {
+        assert_eq!(format_elapsed(Duration::from_secs(0)), "0秒");
+        assert_eq!(format_elapsed(Duration::from_secs(45)), "45秒");
+        assert_eq!(format_elapsed(Duration::from_secs(60)), "1分0秒");
+        assert_eq!(format_elapsed(Duration::from_secs(204)), "3分24秒");
+        assert_eq!(format_elapsed(Duration::from_secs(3725)), "1時間2分5秒");
     }
 }
