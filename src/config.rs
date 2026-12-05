@@ -64,6 +64,7 @@ pub struct AppConfig {
     pub trim_enabled: bool,
     pub trim_start: String,
     pub trim_end: String,
+    pub create_collection_folder: bool,
     // TOMLではテーブル配列は最後に置く必要があるため、必ず末尾に定義する
     pub history: Vec<HistoryEntry>,
 }
@@ -83,6 +84,7 @@ impl Default for AppConfig {
             trim_enabled: false,
             trim_start: "0:00".to_owned(),
             trim_end: "0:15".to_owned(),
+            create_collection_folder: true,
             history: Vec::new(),
         }
     }
@@ -134,6 +136,7 @@ mod tests {
             video_quality: "720p".to_owned(),
             video_fps: "30 fps".to_owned(),
             trim_enabled: true,
+            create_collection_folder: false,
             output_format: OutputFormat::Mp3,
             history: vec![HistoryEntry {
                 path: PathBuf::from("clip.mp3"),
@@ -147,6 +150,7 @@ mod tests {
         assert_eq!(parsed.video_quality, "720p");
         assert_eq!(parsed.video_fps, "30 fps");
         assert!(parsed.trim_enabled);
+        assert!(!parsed.create_collection_folder);
         assert_eq!(parsed.output_format, OutputFormat::Mp3);
         assert_eq!(parsed.history.len(), 1);
     }
@@ -158,6 +162,7 @@ mod tests {
         assert_eq!(parsed.video_quality, "1080p");
         assert_eq!(parsed.video_fps, "60 fps");
         assert!(!parsed.trim_enabled);
+        assert!(parsed.create_collection_folder);
         assert!(parsed.history.is_empty());
     }
 

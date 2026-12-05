@@ -213,11 +213,72 @@ fn parse_playlist_output(stdout: &str, normalized_url: &str, is_channel: bool) -
     }
 }
 
+/// プレイリスト名やチャンネル名を Windows で安全なフォルダ名に整形する。
+pub fn sanitize_folder_name(name: &str) -> Option<String> {
+    let mut sanitized: String = name
+        .trim()
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+
+    while sanitized.ends_with([' ', '.']) {
+        sanitized.pop();
+    }
+    let sanitized = sanitized.trim_start().to_owned();
+    if sanitized.is_empty() {
+        return None;
+    }
+
+    let stem = sanitized
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        Some(format!("_{sanitized}"))
+    } else {
+        Some(sanitized)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         looks_like_channel_url, looks_like_playlist_url, normalize_channel_videos_url,
-        parse_playlist_output,
+        parse_playlist_output, sanitize_folder_name,
     };
 
     #[test]
@@ -273,5 +334,17 @@ ENTRY:2\tNA\tNA\tMy Playlist\tChannelA\tUploaderA\tSecond\tVideo\n";
         assert_eq!(info.entries[1].index, 2);
         assert_eq!(info.entries[1].title, "Second\tVideo");
         assert_eq!(info.entries[1].upload_date, "");
+    }
+
+    #[test]
+    fn sanitizes_folder_names_for_windows() {
+        assert_eq!(
+            sanitize_folder_name("  My: Playlist / Test?  "),
+            Some("My_ Playlist _ Test_".to_owned())
+        );
+        assert_eq!(sanitize_folder_name("Channel Name... "), Some("Channel Name".to_owned()));
+        assert_eq!(sanitize_folder_name("CON"), Some("_CON".to_owned()));
+        assert_eq!(sanitize_folder_name("   ...  "), None);
+        assert_eq!(sanitize_folder_name(""), None);
     }
 }

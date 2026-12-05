@@ -132,6 +132,22 @@ impl PlaylistDialogState {
     }
 }
 
+pub(super) struct LastDownloadOutput {
+    pub(super) path: PathBuf,
+    pub(super) is_collection: bool,
+    pub(super) count: usize,
+}
+
+impl Clone for LastDownloadOutput {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            is_collection: self.is_collection,
+            count: self.count,
+        }
+    }
+}
+
 pub struct DownloaderApp {
     focus_handle: FocusHandle,
     config: AppConfig,
@@ -140,6 +156,7 @@ pub struct DownloaderApp {
     trim_end: String,
     folder: String,
     trimming_enabled: bool,
+    create_collection_folder: bool,
     video_quality: String,
     video_fps: String,
     output_format: OutputFormat,
@@ -161,7 +178,8 @@ pub struct DownloaderApp {
     status: String,
     status_is_error: bool,
     error_detail: Option<String>,
-    last_output: Option<PathBuf>,
+    last_output: Option<LastDownloadOutput>,
+    active_download_is_collection: bool,
     running_download: Option<RunningDownload>,
 }
 
@@ -175,6 +193,7 @@ impl DownloaderApp {
             trim_end: config.trim_end.clone(),
             folder: config.download_directory.to_string_lossy().into_owned(),
             trimming_enabled: config.trim_enabled,
+            create_collection_folder: config.create_collection_folder,
             video_quality: config.video_quality.clone(),
             video_fps: config.video_fps.clone(),
             output_format: config.output_format,
@@ -202,6 +221,7 @@ impl DownloaderApp {
             status_is_error: !binaries_ready,
             error_detail: None,
             last_output: None,
+            active_download_is_collection: false,
             running_download: None,
         }
     }
@@ -676,7 +696,8 @@ impl DownloaderApp {
         let trim_refs = trim
             .as_ref()
             .map(|(start, end)| (start.as_str(), end.as_str()));
-        self.start_download_process(&url, PlaylistSelection::None, trim_refs, window, cx);
+        let folder = PathBuf::from(self.folder.trim());
+        self.start_download_process(&url, folder, PlaylistSelection::None, trim_refs, window, cx);
     }
 
     fn begin_playlist_fetch(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -745,12 +766,13 @@ impl DownloaderApp {
     fn start_download_process(
         &mut self,
         url: &str,
+        folder: PathBuf,
         playlist: PlaylistSelection<'_>,
         trim_refs: Option<(&str, &str)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let folder = PathBuf::from(self.folder.trim());
+        let is_collection = !matches!(playlist, PlaylistSelection::None);
         let (sender, receiver) = mpsc::channel();
         match downloader::start(
             DownloadRequest {
@@ -772,6 +794,7 @@ impl DownloaderApp {
         }
 
         self.downloading = true;
+        self.active_download_is_collection = is_collection;
         self.progress_info = None;
         self.last_output = None;
         self.error_detail = None;
@@ -823,11 +846,20 @@ impl DownloaderApp {
                 self.running_download = None;
                 self.progress_info = None;
                 match result {
-                    Ok(path) => {
-                        self.status = "ダウンロードが完了しました".to_owned();
+                    Ok(summary) => {
+                        let is_collection = self.active_download_is_collection;
+                        self.status = if is_collection {
+                            format!("{}件の動画をダウンロードしました", summary.count)
+                        } else {
+                            "ダウンロードが完了しました".to_owned()
+                        };
                         self.status_is_error = false;
-                        self.push_history(&path);
-                        self.last_output = Some(path);
+                        self.push_history(&summary.path);
+                        self.last_output = Some(LastDownloadOutput {
+                            path: summary.path,
+                            is_collection,
+                            count: summary.count,
+                        });
                     }
                     Err(AppError::Cancelled) => {
                         self.status = "ダウンロードをキャンセルしました".to_owned();
@@ -1192,6 +1224,28 @@ impl DownloaderApp {
         cx.notify();
     }
 
+    pub(super) fn toggle_create_collection_folder(
+        &mut self,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_collection_folder = !self.create_collection_folder;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn collection_download_folder(&self, info: &PlaylistInfo) -> PathBuf {
+        let base = PathBuf::from(self.folder.trim());
+        if self.create_collection_folder
+            && let Some(subfolder) = playlist::sanitize_folder_name(&info.source_name)
+        {
+            base.join(subfolder)
+        } else {
+            base
+        }
+    }
+
     pub(super) fn download_all_playlist(
         &mut self,
         _: &ClickEvent,
@@ -1212,8 +1266,10 @@ impl DownloaderApp {
         let trim_refs = trim
             .as_ref()
             .map(|(start, end)| (start.as_str(), end.as_str()));
+        let folder = self.collection_download_folder(&dialog.info);
         self.start_download_process(
             &dialog.info.normalized_url,
+            folder,
             PlaylistSelection::All,
             trim_refs,
             window,
@@ -1259,8 +1315,10 @@ impl DownloaderApp {
         let trim_refs = trim
             .as_ref()
             .map(|(start, end)| (start.as_str(), end.as_str()));
+        let folder = self.collection_download_folder(&dialog.info);
         self.start_download_process(
             &dialog.info.normalized_url,
+            folder,
             PlaylistSelection::Items(&items),
             trim_refs,
             window,
@@ -1280,6 +1338,7 @@ impl DownloaderApp {
         self.config.video_fps = self.video_fps.clone();
         self.config.output_format = self.output_format;
         self.config.trim_enabled = self.trimming_enabled;
+        self.config.create_collection_folder = self.create_collection_folder;
         self.config.trim_start = self.trim_start.clone();
         self.config.trim_end = self.trim_end.clone();
         if let Err(error) = self.config.save() {

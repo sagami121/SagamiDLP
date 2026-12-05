@@ -13,10 +13,16 @@ use std::{
     thread,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadSummary {
+    pub path: PathBuf,
+    pub count: usize,
+}
+
 #[derive(Debug)]
 pub enum DownloadEvent {
     Progress(ProgressInfo),
-    Finished(Result<PathBuf, AppError>),
+    Finished(Result<DownloadSummary, AppError>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -131,6 +137,8 @@ pub fn start(
 
     thread::spawn(move || {
         let mut output_path: Option<(u8, PathBuf)> = None;
+        let mut completed_paths: Vec<PathBuf> = Vec::new();
+        let mut seen_completed: HashSet<PathBuf> = HashSet::new();
         let mut output_tail = Vec::new();
         let stderr_reader = stderr.map(|stderr| {
             thread::spawn(move || -> Result<String, AppError> {
@@ -168,12 +176,23 @@ pub fn start(
             }
             output_tail.push(line.clone());
 
-            if let Some(path) = parse_output_path(&line)
-                && output_path
+            if let Some(path) = parse_output_path(&line) {
+                if path.0 == 3 {
+                    let resolved = if path.1.is_absolute() {
+                        path.1.clone()
+                    } else {
+                        download_folder.join(&path.1)
+                    };
+                    if seen_completed.insert(resolved.clone()) {
+                        completed_paths.push(resolved);
+                    }
+                }
+                if output_path
                     .as_ref()
                     .is_none_or(|(priority, _)| path.0 >= *priority)
-            {
-                output_path = Some(path);
+                {
+                    output_path = Some(path);
+                }
             }
 
             if let Some(progress) = line.strip_prefix("download:").and_then(parse_progress_info) {
@@ -211,25 +230,37 @@ pub fn start(
                 match status {
                     _ if worker_cancel.load(Ordering::Relaxed) => Err(AppError::Cancelled),
                     status if status.success() => {
-                        let reported_path = output_path.map(|(_, path)| {
-                            if path.is_absolute() {
-                                path
-                            } else {
-                                download_folder.join(path)
-                            }
-                        });
-                        let path_result = if let Some(path) =
-                            reported_path.filter(|path| is_nonempty_file(path))
-                        {
-                            Ok(Some(path))
-                        } else {
-                            find_new_output(&download_folder, &existing_files)
-                        };
-                        path_result.and_then(|path| {
-                            path.ok_or_else(|| {
-                                AppError::OutputFileNotFound(download_folder.clone())
+                        let valid_completed: Vec<PathBuf> = completed_paths
+                            .into_iter()
+                            .filter(|path| is_nonempty_file(path))
+                            .collect();
+                        if let Some(last_path) = valid_completed.last().cloned() {
+                            Ok(DownloadSummary {
+                                path: last_path,
+                                count: valid_completed.len(),
                             })
-                        })
+                        } else {
+                            let reported_path = output_path.map(|(_, path)| {
+                                if path.is_absolute() {
+                                    path
+                                } else {
+                                    download_folder.join(path)
+                                }
+                            });
+                            let path_result = if let Some(path) =
+                                reported_path.filter(|path| is_nonempty_file(path))
+                            {
+                                Ok(Some(path))
+                            } else {
+                                find_new_output(&download_folder, &existing_files)
+                            };
+                            path_result.and_then(|path| {
+                                path.map(|path| DownloadSummary { path, count: 1 })
+                                    .ok_or_else(|| {
+                                        AppError::OutputFileNotFound(download_folder.clone())
+                                    })
+                            })
+                        }
                     }
                     status => {
                         output_tail.extend(stderr_text.lines().map(str::to_owned));
@@ -439,6 +470,7 @@ fn build_args(ffmpeg: Option<&Path>, request: &DownloadRequest<'_>) -> Vec<Strin
         "-o".to_owned(),
         "%(title)s.%(ext)s".to_owned(),
         "--newline".to_owned(),
+        "--progress".to_owned(),
         "--no-colors".to_owned(),
         "--encoding".to_owned(),
         "utf-8".to_owned(),
@@ -649,6 +681,7 @@ mod tests {
             args.windows(2)
                 .any(|pair| pair == ["--merge-output-format", "mp4"])
         );
+        assert!(args.iter().any(|arg| arg == "--progress"));
         assert_eq!(
             args.last().map(String::as_str),
             Some("https://youtu.be/example")

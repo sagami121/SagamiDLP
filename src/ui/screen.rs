@@ -508,8 +508,8 @@ impl DownloaderApp {
                     .child(button)
                     .when_some(blocker, |this, message| this.child(hint(message, RED)))
                     .when(self.downloading, |this| this.child(self.progress_card()))
-                    .when_some(self.last_output.clone(), |this, path| {
-                        this.child(self.result_card(path, cx))
+                    .when_some(self.last_output.clone(), |this, output| {
+                        this.child(self.result_card(output, cx))
                     })
                     .when_some(self.error_detail.clone(), |this, detail| {
                         this.child(self.error_card(detail, cx))
@@ -617,11 +617,26 @@ impl DownloaderApp {
             )
     }
 
-    fn result_card(&self, path: PathBuf, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+    fn result_card(&self, output: LastDownloadOutput, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = if output.is_collection {
+            format!("{}件の動画をダウンロードしました", output.count)
+        } else {
+            "ダウンロードが完了しました".to_owned()
+        };
+        let subtitle = if output.is_collection {
+            output
+                .path
+                .parent()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|| output.path.display().to_string())
+        } else {
+            output
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let path = output.path;
         div()
             .flex()
             .flex_col()
@@ -637,14 +652,14 @@ impl DownloaderApp {
                     .items_center()
                     .gap_2()
                     .child(status_dot(GREEN))
-                    .child(div().text_sm().child("ダウンロードが完了しました")),
+                    .child(div().text_sm().child(title)),
             )
             .child(
                 div()
                     .truncate()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child(name),
+                    .child(subtitle),
             )
             .child(
                 div()
@@ -794,6 +809,14 @@ impl DownloaderApp {
             )
         };
 
+        let sanitized_folder = playlist::sanitize_folder_name(&dialog.info.source_name);
+        let create_folder_enabled = sanitized_folder.is_some();
+        let create_folder_checked = create_folder_enabled && self.create_collection_folder;
+        let folder_checkbox_label = match &sanitized_folder {
+            Some(name) => format!("フォルダを作成して保存（{name}）"),
+            None => "フォルダを作成して保存（名前を取得できませんでした）".to_owned(),
+        };
+
         let sort_buttons = PlaylistSortMode::ALL.into_iter().map(|(mode, label)| {
             let active = dialog.sort_mode == mode;
             div()
@@ -869,7 +892,7 @@ impl DownloaderApp {
                     .flex_col()
                     .gap_4()
                     .w(px(680.0))
-                    .max_h(px(660.0))
+                    .max_h(px(720.0))
                     .p_6()
                     .rounded_xl()
                     .border_1()
@@ -1026,6 +1049,51 @@ impl DownloaderApp {
                                         )
                                     })
                             })),
+                    )
+                    .child(
+                        div()
+                            .id("playlist-create-folder")
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(FIELD))
+                            .when(create_folder_enabled, |this| {
+                                this.cursor_pointer()
+                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .on_click(cx.listener(Self::toggle_create_collection_folder))
+                            })
+                            .when(!create_folder_enabled, |this| {
+                                this.opacity(0.5).cursor_not_allowed()
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .size(px(18.0))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(if create_folder_checked { BLUE } else { BORDER }))
+                                    .bg(rgb(if create_folder_checked { BLUE } else { CARD }))
+                                    .text_xs()
+                                    .text_color(rgb(TEXT))
+                                    .child(if create_folder_checked { "✓" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(rgb(TEXT))
+                                    .child(folder_checkbox_label),
+                            ),
                     )
                     .child(
                         div()
