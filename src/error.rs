@@ -45,6 +45,12 @@ pub enum AppError {
     #[error("ダウンロード結果を取得できません: {0}")]
     WaitForDownloader(#[source] io::Error),
 
+    #[error("yt-dlp の更新結果を取得できません: {0}")]
+    WaitForUpdater(#[source] io::Error),
+
+    #[error("yt-dlp の更新に失敗しました (終了コード {code:?})。\n{output}")]
+    UpdateFailed { code: Option<i32>, output: String },
+
     #[error("出力先を読み取れません: {0}")]
     ReadOutputDirectory(#[source] io::Error),
 

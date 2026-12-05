@@ -1,4 +1,4 @@
-use super::components::{
+﻿use super::components::{
     captioned, hint, secondary_button, section_label, status_dot, toggle_switch,
 };
 use super::*;
@@ -39,6 +39,34 @@ impl DownloaderApp {
             (GREEN, "yt-dlp / ffmpeg 準備完了")
         } else {
             (RED, "yt-dlp / ffmpeg が見つかりません")
+        };
+        let can_update = !self.downloading && !self.updating_yt_dlp;
+        let update_label = if self.updating_yt_dlp {
+            "更新中..."
+        } else {
+            "yt-dlp 更新"
+        };
+        let update_button = if can_update {
+            secondary_button("update-yt-dlp", update_label)
+                .h(px(36.0))
+                .on_click(cx.listener(Self::update_yt_dlp))
+        } else {
+            div()
+                .id("update-yt-dlp")
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(36.0))
+                .px_4()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(CARD))
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .cursor_not_allowed()
+                .opacity(0.6)
+                .child(update_label)
         };
         div()
             .flex()
@@ -98,6 +126,7 @@ impl DownloaderApp {
                             .child(status_dot(tool_color))
                             .child(tool_text),
                     )
+                    .child(update_button)
                     .child(
                         secondary_button("open-folder", "保存先を開く")
                             .h(px(36.0))
@@ -109,7 +138,7 @@ impl DownloaderApp {
     fn status_bar(&self) -> impl IntoElement {
         let color = if self.status_is_error {
             RED
-        } else if self.downloading {
+        } else if self.downloading || self.updating_yt_dlp {
             BLUE
         } else {
             GREEN

@@ -4,7 +4,7 @@ use gpui::{
 };
 use sagami_youtube_downloader::{
     config::{AppConfig, HistoryEntry, OutputFormat},
-    downloader::{self, DownloadEvent, ProgressInfo, RunningDownload},
+    downloader::{self, DownloadEvent, ProgressInfo, RunningDownload, UpdateResult},
     error::AppError,
 };
 use std::{
@@ -64,6 +64,7 @@ pub struct DownloaderApp {
     selecting_all: bool,
     binaries_ready: bool,
     downloading: bool,
+    updating_yt_dlp: bool,
     progress_info: Option<ProgressInfo>,
     status: String,
     status_is_error: bool,
@@ -92,6 +93,7 @@ impl DownloaderApp {
             selecting_all: false,
             binaries_ready,
             downloading: false,
+            updating_yt_dlp: false,
             progress_info: None,
             status: if binaries_ready {
                 "準備完了".to_owned()
@@ -516,6 +518,9 @@ impl DownloaderApp {
         if !self.binaries_ready {
             return Err(AppError::MissingBinary("yt-dlp / ffmpeg").to_string());
         }
+        if self.updating_yt_dlp {
+            return Err("yt-dlp を更新中です".to_owned());
+        }
         Ok(trim)
     }
 
@@ -530,7 +535,7 @@ impl DownloaderApp {
     }
 
     fn begin_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.downloading {
+        if self.downloading || self.updating_yt_dlp {
             return;
         }
         let trim = match self.validate() {
@@ -673,6 +678,77 @@ impl DownloaderApp {
                 Err(error) => self.set_error(&format!("停止できませんでした: {error}"), cx),
             }
         }
+    }
+
+    fn update_yt_dlp(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.downloading || self.updating_yt_dlp {
+            return;
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        if let Err(error) = downloader::start_update(sender) {
+            self.set_error(&error.to_string(), cx);
+            return;
+        }
+
+        self.updating_yt_dlp = true;
+        self.error_detail = None;
+        self.status = "yt-dlp を更新中...".to_owned();
+        self.status_is_error = false;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let result = match receiver.try_recv() {
+                    Ok(result) => result,
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        let update = this.update(cx, |this, cx| {
+                            this.updating_yt_dlp = false;
+                            this.set_error("yt-dlp の更新処理が予期せず終了しました", cx);
+                        });
+                        if let Err(error) = update {
+                            tracing::warn!(%error, "Could not report yt-dlp update failure");
+                        }
+                        break;
+                    }
+                };
+                if let Err(error) =
+                    this.update(cx, |this, cx| this.handle_update_result(result, cx))
+                {
+                    tracing::warn!(%error, "Could not apply yt-dlp update result");
+                }
+                break;
+            }
+        });
+        task.detach();
+    }
+
+    fn handle_update_result(
+        &mut self,
+        result: Result<UpdateResult, AppError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.updating_yt_dlp = false;
+        self.binaries_ready = downloader::binaries_ready();
+        match result {
+            Ok(outcome) => {
+                self.status = outcome.message;
+                self.status_is_error = false;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.status = message.lines().next().unwrap_or_default().to_owned();
+                self.status_is_error = true;
+                self.error_detail = Some(message);
+            }
+        }
+        cx.notify();
     }
 
     fn set_error(&mut self, message: &str, cx: &mut Context<Self>) {
