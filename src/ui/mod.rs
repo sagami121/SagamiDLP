@@ -3,7 +3,7 @@ use gpui::{
     rgb,
 };
 use sagami_youtube_downloader::{
-    config::{AppConfig, HistoryEntry, OutputFormat},
+    config::{AppConfig, FilenameTemplate, HistoryEntry, OutputFormat},
     downloader::{
         self, DownloadEvent, DownloadRequest, PlaylistSelection, ProgressInfo, RunningDownload,
     },
@@ -160,6 +160,7 @@ pub struct DownloaderApp {
     video_quality: String,
     video_fps: String,
     output_format: OutputFormat,
+    filename_template: FilenameTemplate,
     advanced_settings_open: bool,
     active_input: Option<InputField>,
     cursor: usize,
@@ -197,6 +198,7 @@ impl DownloaderApp {
             video_quality: config.video_quality.clone(),
             video_fps: config.video_fps.clone(),
             output_format: config.output_format,
+            filename_template: config.filename_template,
             advanced_settings_open: false,
             config,
             active_input: None,
@@ -604,6 +606,14 @@ impl DownloaderApp {
         }
     }
 
+    fn set_filename_template(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        if let Some(template) = FilenameTemplate::from_label(label) {
+            self.filename_template = template;
+            self.persist_settings();
+            cx.notify();
+        }
+    }
+
     fn toggle_trim(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.trimming_enabled = !self.trimming_enabled;
         self.persist_settings();
@@ -781,6 +791,7 @@ impl DownloaderApp {
                 quality: &self.video_quality,
                 fps: fps_value(&self.video_fps),
                 output_format: self.output_format,
+                filename_template: self.filename_template,
                 trim: trim_refs,
                 playlist,
             },
@@ -1337,6 +1348,7 @@ impl DownloaderApp {
         self.config.video_quality = self.video_quality.clone();
         self.config.video_fps = self.video_fps.clone();
         self.config.output_format = self.output_format;
+        self.config.filename_template = self.filename_template;
         self.config.trim_enabled = self.trimming_enabled;
         self.config.create_collection_folder = self.create_collection_folder;
         self.config.trim_start = self.trim_start.clone();

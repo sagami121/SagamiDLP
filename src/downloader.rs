@@ -1,4 +1,7 @@
-use crate::{config::OutputFormat, error::AppError};
+use crate::{
+    config::{FilenameTemplate, OutputFormat},
+    error::AppError,
+};
 use std::{
     collections::HashSet,
     env, fs,
@@ -85,6 +88,7 @@ pub struct DownloadRequest<'a> {
     pub quality: &'a str,
     pub fps: &'a str,
     pub output_format: OutputFormat,
+    pub filename_template: FilenameTemplate,
     pub trim: Option<(&'a str, &'a str)>,
     pub playlist: PlaylistSelection<'a>,
 }
@@ -490,7 +494,7 @@ fn build_args(ffmpeg: Option<&Path>, request: &DownloadRequest<'_>) -> Vec<Strin
         "-P".to_owned(),
         request.folder.to_string_lossy().into_owned(),
         "-o".to_owned(),
-        "%(title)s.%(ext)s".to_owned(),
+        request.filename_template.yt_dlp_template().to_owned(),
         "--newline".to_owned(),
         "--progress".to_owned(),
         "--no-colors".to_owned(),
@@ -621,9 +625,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadRequest, OutputFormat, PlaylistSelection, build_args, decode_process_output,
-        find_new_output, has_http_scheme, is_media_file, parse_output_path, parse_progress_info,
-        parse_time,
+        DownloadRequest, FilenameTemplate, OutputFormat, PlaylistSelection, build_args,
+        decode_process_output, find_new_output, has_http_scheme, is_media_file, parse_output_path,
+        parse_progress_info, parse_time,
     };
     use std::{
         collections::HashSet,
@@ -682,6 +686,7 @@ mod tests {
                 quality: "1080p",
                 fps: "60",
                 output_format: OutputFormat::Mp4,
+                filename_template: FilenameTemplate::DateTitle,
                 trim: Some(("0:10", "0:30")),
                 playlist: PlaylistSelection::None,
             },
@@ -704,6 +709,9 @@ mod tests {
                 .any(|pair| pair == ["--merge-output-format", "mp4"])
         );
         assert!(args.iter().any(|arg| arg == "--progress"));
+        assert!(args.windows(2).any(|pair| {
+            pair == ["-o", FilenameTemplate::DateTitle.yt_dlp_template()]
+        }));
         assert_eq!(
             args.last().map(String::as_str),
             Some("https://youtu.be/example")
@@ -721,6 +729,7 @@ mod tests {
                     quality: "1080p",
                     fps: "60",
                     output_format: format,
+                    filename_template: FilenameTemplate::default(),
                     trim: None,
                     playlist: PlaylistSelection::None,
                 },

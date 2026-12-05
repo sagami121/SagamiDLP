@@ -437,10 +437,11 @@ impl DownloaderApp {
                                     .gap_1()
                                     .child(section_label("詳細設定"))
                                     .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                        "{} · {} · {}",
+                                        "{} · {} · {} · {}",
                                         self.output_format.label(),
                                         self.video_quality,
-                                        self.video_fps
+                                        self.video_fps,
+                                        self.filename_template.label()
                                     ))),
                             )
                             .child(div().text_xs().text_color(rgb(MUTED)).child(
@@ -495,6 +496,26 @@ impl DownloaderApp {
                                         Self::set_fps,
                                         cx,
                                     ),
+                                ))
+                                .child(captioned(
+                                    "ファイル名",
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(self.segmented(
+                                            "filename-template",
+                                            &FilenameTemplate::LABELS,
+                                            self.filename_template.label(),
+                                            true,
+                                            Self::set_filename_template,
+                                            cx,
+                                        ))
+                                        .child(hint(
+                                            self.filename_template
+                                                .preview(self.output_format.as_str()),
+                                            MUTED,
+                                        )),
                                 )),
                         )
                     }),

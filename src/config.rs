@@ -48,6 +48,62 @@ impl OutputFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FilenameTemplate {
+    #[default]
+    Title,
+    DateTitle,
+    ChannelTitle,
+    PlaylistIndexTitle,
+}
+
+impl FilenameTemplate {
+    pub const LABELS: [&'static str; 4] = [
+        "タイトル",
+        "[投稿日] タイトル",
+        "チャンネル - タイトル",
+        "番号 - タイトル",
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Title => "タイトル",
+            Self::DateTitle => "[投稿日] タイトル",
+            Self::ChannelTitle => "チャンネル - タイトル",
+            Self::PlaylistIndexTitle => "番号 - タイトル",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "タイトル" => Some(Self::Title),
+            "[投稿日] タイトル" => Some(Self::DateTitle),
+            "チャンネル - タイトル" => Some(Self::ChannelTitle),
+            "番号 - タイトル" => Some(Self::PlaylistIndexTitle),
+            _ => None,
+        }
+    }
+
+    pub fn yt_dlp_template(self) -> &'static str {
+        match self {
+            Self::Title => "%(title)s.%(ext)s",
+            Self::DateTitle => "[%(upload_date>%Y-%m-%d|NA)s] %(title)s.%(ext)s",
+            Self::ChannelTitle => "%(channel,uploader|不明)s - %(title)s.%(ext)s",
+            Self::PlaylistIndexTitle => "%(playlist_index&{:02d} - |)s%(title)s.%(ext)s",
+        }
+    }
+
+    pub fn preview(self, ext: &str) -> String {
+        match self {
+            Self::Title => format!("例: 動画タイトル.{ext}"),
+            Self::DateTitle => format!("例: [2026-01-01] 動画タイトル.{ext}"),
+            Self::ChannelTitle => format!("例: チャンネル名 - 動画タイトル.{ext}"),
+            Self::PlaylistIndexTitle => format!("例: 01 - 動画タイトル.{ext}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HistoryEntry {
     pub path: PathBuf,
@@ -61,6 +117,7 @@ pub struct AppConfig {
     pub video_quality: String,
     pub video_fps: String,
     pub output_format: OutputFormat,
+    pub filename_template: FilenameTemplate,
     pub trim_enabled: bool,
     pub trim_start: String,
     pub trim_end: String,
@@ -81,6 +138,7 @@ impl Default for AppConfig {
             video_quality: "1080p".to_owned(),
             video_fps: "60 fps".to_owned(),
             output_format: OutputFormat::Mp4,
+            filename_template: FilenameTemplate::Title,
             trim_enabled: false,
             trim_start: "0:00".to_owned(),
             trim_end: "0:15".to_owned(),
@@ -127,7 +185,7 @@ fn config_path() -> Result<PathBuf, AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, HistoryEntry, OutputFormat};
+    use super::{AppConfig, FilenameTemplate, HistoryEntry, OutputFormat};
     use std::path::PathBuf;
 
     #[test]
@@ -138,6 +196,7 @@ mod tests {
             trim_enabled: true,
             create_collection_folder: false,
             output_format: OutputFormat::Mp3,
+            filename_template: FilenameTemplate::ChannelTitle,
             history: vec![HistoryEntry {
                 path: PathBuf::from("clip.mp3"),
                 title: "clip.mp3".to_owned(),
@@ -152,6 +211,7 @@ mod tests {
         assert!(parsed.trim_enabled);
         assert!(!parsed.create_collection_folder);
         assert_eq!(parsed.output_format, OutputFormat::Mp3);
+        assert_eq!(parsed.filename_template, FilenameTemplate::ChannelTitle);
         assert_eq!(parsed.history.len(), 1);
     }
 
@@ -162,6 +222,7 @@ mod tests {
         assert_eq!(parsed.video_quality, "1080p");
         assert_eq!(parsed.video_fps, "60 fps");
         assert!(!parsed.trim_enabled);
+        assert_eq!(parsed.filename_template, FilenameTemplate::Title);
         assert!(parsed.create_collection_folder);
         assert!(parsed.history.is_empty());
     }
@@ -171,6 +232,12 @@ mod tests {
         for label in OutputFormat::LABELS {
             assert_eq!(
                 OutputFormat::from_label(label).map(OutputFormat::label),
+                Some(label)
+            );
+        }
+        for label in FilenameTemplate::LABELS {
+            assert_eq!(
+                FilenameTemplate::from_label(label).map(FilenameTemplate::label),
                 Some(label)
             );
         }
