@@ -2,7 +2,7 @@ use crate::{config::OutputFormat, error::AppError};
 use std::{
     collections::HashSet,
     env, fs,
-    io::{BufRead, Read},
+    io::BufRead,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -140,13 +140,35 @@ pub fn start(
         let mut completed_paths: Vec<PathBuf> = Vec::new();
         let mut seen_completed: HashSet<PathBuf> = HashSet::new();
         let mut output_tail = Vec::new();
+        let stderr_events = events.clone();
         let stderr_reader = stderr.map(|stderr| {
             thread::spawn(move || -> Result<String, AppError> {
-                let mut bytes = Vec::new();
-                std::io::BufReader::new(stderr)
-                    .read_to_end(&mut bytes)
-                    .map_err(AppError::ReadStderr)?;
-                Ok(decode_process_output(&bytes))
+                let mut reader = std::io::BufReader::new(stderr);
+                let mut line_bytes = Vec::new();
+                let mut lines = Vec::new();
+                loop {
+                    line_bytes.clear();
+                    match reader.read_until(b'\n', &mut line_bytes) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if line_bytes.last() == Some(&b'\n') {
+                                line_bytes.pop();
+                            }
+                            if line_bytes.last() == Some(&b'\r') {
+                                line_bytes.pop();
+                            }
+                            let line = decode_process_output(&line_bytes);
+                            if let Some(progress) =
+                                line.strip_prefix("PROGRESS:").and_then(parse_progress_info)
+                            {
+                                let _ = stderr_events.send(DownloadEvent::Progress(progress));
+                            }
+                            lines.push(line);
+                        }
+                        Err(error) => return Err(AppError::ReadStderr(error)),
+                    }
+                }
+                Ok(lines.join("\n"))
             })
         });
 
@@ -195,7 +217,7 @@ pub fn start(
                 }
             }
 
-            if let Some(progress) = line.strip_prefix("download:").and_then(parse_progress_info) {
+            if let Some(progress) = line.strip_prefix("PROGRESS:").and_then(parse_progress_info) {
                 let _ = events.send(DownloadEvent::Progress(progress));
             }
         }
@@ -478,7 +500,7 @@ fn build_args(ffmpeg: Option<&Path>, request: &DownloadRequest<'_>) -> Vec<Strin
         "--print".to_owned(),
         "after_move:FILEPATH:%(filepath)s".to_owned(),
         "--progress-template".to_owned(),
-        "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress.eta)s|%(info.title)s"
+        "download:PROGRESS:%(progress._percent_str)s|%(progress._speed_str)s|%(progress.eta)s|%(info.title)s"
             .to_owned(),
     ];
 
