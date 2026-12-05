@@ -317,7 +317,7 @@ fn is_media_file(path: &Path) -> bool {
         .is_some_and(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v"
+                "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mp3" | "m4a"
             )
         })
 }
@@ -388,25 +388,38 @@ fn build_args(
         ]);
     }
 
-    let mut video_selector = "bv*".to_owned();
-    if quality != "Best"
-        && let Some(height) = quality
-            .strip_suffix('p')
-            .filter(|height| height.parse::<u32>().is_ok())
-    {
-        video_selector.push_str(&format!("[height<={height}]"));
+    if output_format.is_audio() {
+        args.extend([
+            "-f".to_owned(),
+            "ba/b".to_owned(),
+            "-x".to_owned(),
+            "--audio-format".to_owned(),
+            output_format.as_str().to_owned(),
+        ]);
+        if matches!(output_format, OutputFormat::Mp3) {
+            args.extend(["--audio-quality".to_owned(), "320K".to_owned()]);
+        }
+    } else {
+        let mut video_selector = "bv*".to_owned();
+        if quality != "Best"
+            && let Some(height) = quality
+                .strip_suffix('p')
+                .filter(|height| height.parse::<u32>().is_ok())
+        {
+            video_selector.push_str(&format!("[height<={height}]"));
+        }
+        if fps != "Any" && fps.parse::<u32>().is_ok() {
+            video_selector.push_str(&format!("[fps<={fps}]"));
+        }
+        args.extend([
+            "-f".to_owned(),
+            format!("{video_selector}+ba[acodec*=mp4a]/{video_selector}+ba[ext=m4a]/{video_selector}+ba/b[ext=mp4]/b"),
+            "--format-sort".to_owned(),
+            "res,fps,vcodec:avc".to_owned(),
+            "--merge-output-format".to_owned(),
+            output_format.as_str().to_owned(),
+        ]);
     }
-    if fps != "Any" && fps.parse::<u32>().is_ok() {
-        video_selector.push_str(&format!("[fps<={fps}]"));
-    }
-    args.extend([
-        "-f".to_owned(),
-        format!("{video_selector}+ba[acodec*=mp4a]/{video_selector}+ba[ext=m4a]/{video_selector}+ba/b[ext=mp4]/b"),
-        "--format-sort".to_owned(),
-        "res,fps,vcodec:avc".to_owned(),
-        "--merge-output-format".to_owned(),
-        output_format.as_str().to_owned(),
-    ]);
 
     if let Some((start, end)) = trim {
         args.extend([
@@ -461,7 +474,7 @@ use std::os::windows::process::CommandExt;
 mod tests {
     use super::{
         OutputFormat, build_args, decode_process_output, find_new_output, has_http_scheme,
-        parse_output_path, parse_progress_info, parse_time,
+        is_media_file, parse_output_path, parse_progress_info, parse_time,
     };
     use std::{
         collections::HashSet,
@@ -542,6 +555,43 @@ mod tests {
             args.last().map(String::as_str),
             Some("https://youtu.be/example")
         );
+    }
+
+    #[test]
+    fn builds_audio_extraction_arguments_without_merge_format() {
+        for (format, label) in [(OutputFormat::Mp3, "mp3"), (OutputFormat::M4a, "m4a")] {
+            let args = build_args(
+                Some(Path::new("C:\\tools\\ffmpeg.exe")),
+                "https://youtu.be/example",
+                Path::new("C:\\Videos"),
+                "1080p",
+                "60",
+                format,
+                None,
+            );
+
+            assert!(args.iter().any(|arg| arg == "-x"));
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--audio-format", label])
+            );
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|pair| pair[0] == "--merge-output-format")
+            );
+            assert_eq!(
+                args.windows(2)
+                    .any(|pair| pair == ["--audio-quality", "320K"]),
+                matches!(format, OutputFormat::Mp3)
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_audio_files_as_download_outputs() {
+        assert!(is_media_file(Path::new("clip.mp3")));
+        assert!(is_media_file(Path::new("clip.m4a")));
     }
 
     #[test]
