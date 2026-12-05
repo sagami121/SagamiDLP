@@ -2,7 +2,7 @@ use super::components::{
     captioned, hint, secondary_button, section_label, status_dot, toggle_switch,
 };
 use super::*;
-use gpui::{SharedString, relative};
+use gpui::{Animation, AnimationExt, SharedString, relative};
 
 type Pick = fn(&mut DownloaderApp, &'static str, &mut Context<DownloaderApp>);
 
@@ -452,73 +452,105 @@ impl DownloaderApp {
                                 },
                             )),
                     )
-                    .when(self.advanced_settings_open, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .px_3()
-                                .child(section_label("出力設定"))
-                                .child(captioned(
-                                    "形式",
-                                    self.segmented(
-                                        "format",
-                                        &OutputFormat::LABELS,
-                                        self.output_format.label(),
-                                        true,
-                                        Self::set_format,
-                                        cx,
-                                    ),
-                                ))
-                                .child(captioned(
-                                    if audio {
-                                        "解像度（音声のみでは無効）"
+                    .when(
+                        self.advanced_settings_open || self.advanced_settings_closing,
+                        |this| {
+                            let opening = self.advanced_settings_open;
+                            let anim_id = SharedString::from(format!(
+                                "advanced-settings-panel-{}",
+                                self.advanced_settings_anim_seq
+                            ));
+                            let animation = if opening {
+                                Animation::new(Duration::from_millis(280)).with_easing(|t| {
+                                    if t >= 1.0 {
+                                        1.0
                                     } else {
-                                        "解像度"
-                                    },
-                                    self.segmented(
-                                        "quality",
-                                        &QUALITY_OPTIONS,
-                                        &self.video_quality,
-                                        !audio,
-                                        Self::set_quality,
-                                        cx,
-                                    ),
-                                ))
-                                .child(captioned(
-                                    "フレームレート",
-                                    self.segmented(
-                                        "fps",
-                                        &FPS_OPTIONS,
-                                        &self.video_fps,
-                                        !audio,
-                                        Self::set_fps,
-                                        cx,
-                                    ),
-                                ))
-                                .child(captioned(
-                                    "ファイル名",
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(self.segmented(
-                                            "filename-template",
-                                            &FilenameTemplate::LABELS,
-                                            self.filename_template.label(),
-                                            true,
-                                            Self::set_filename_template,
-                                            cx,
-                                        ))
-                                        .child(hint(
-                                            self.filename_template
-                                                .preview(self.output_format.as_str()),
-                                            MUTED,
-                                        )),
-                                )),
-                        )
-                    }),
+                                        1.0 - 2.0f32.powf(-10.0 * t)
+                                    }
+                                })
+                            } else {
+                                Animation::new(Duration::from_millis(220))
+                                    .with_easing(|t| 1.0 - (1.0 - t).powi(3))
+                            };
+                            this.child(
+                                div()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .px_3()
+                                            .child(section_label("出力設定"))
+                                            .child(captioned(
+                                                "形式",
+                                                self.segmented(
+                                                    "format",
+                                                    &OutputFormat::LABELS,
+                                                    self.output_format.label(),
+                                                    true,
+                                                    Self::set_format,
+                                                    cx,
+                                                ),
+                                            ))
+                                            .child(captioned(
+                                                if audio {
+                                                    "解像度（音声のみでは無効）"
+                                                } else {
+                                                    "解像度"
+                                                },
+                                                self.segmented(
+                                                    "quality",
+                                                    &QUALITY_OPTIONS,
+                                                    &self.video_quality,
+                                                    !audio,
+                                                    Self::set_quality,
+                                                    cx,
+                                                ),
+                                            ))
+                                            .child(captioned(
+                                                "フレームレート",
+                                                self.segmented(
+                                                    "fps",
+                                                    &FPS_OPTIONS,
+                                                    &self.video_fps,
+                                                    !audio,
+                                                    Self::set_fps,
+                                                    cx,
+                                                ),
+                                            ))
+                                            .child(captioned(
+                                                "ファイル名",
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(self.segmented(
+                                                        "filename-template",
+                                                        &FilenameTemplate::LABELS,
+                                                        self.filename_template.label(),
+                                                        true,
+                                                        Self::set_filename_template,
+                                                        cx,
+                                                    ))
+                                                    .child(hint(
+                                                        self.filename_template
+                                                            .preview(self.output_format.as_str()),
+                                                        MUTED,
+                                                    )),
+                                            )),
+                                    )
+                                    .with_animation(anim_id, animation, move |this, delta| {
+                                        let progress = if opening { delta } else { 1.0 - delta };
+                                        this.max_h(px(330.0 * progress))
+                                            .pt(px(4.0 * progress))
+                                            .mt(px(-12.0 * (1.0 - progress)))
+                                            .opacity((progress * 1.4).min(1.0))
+                                    }),
+                            )
+                        },
+                    ),
             )
             // Action area
             .child(

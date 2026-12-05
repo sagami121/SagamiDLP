@@ -162,6 +162,8 @@ pub struct DownloaderApp {
     output_format: OutputFormat,
     filename_template: FilenameTemplate,
     advanced_settings_open: bool,
+    advanced_settings_closing: bool,
+    advanced_settings_anim_seq: usize,
     active_input: Option<InputField>,
     cursor: usize,
     selecting_all: bool,
@@ -200,6 +202,8 @@ impl DownloaderApp {
             output_format: config.output_format,
             filename_template: config.filename_template,
             advanced_settings_open: false,
+            advanced_settings_closing: false,
+            advanced_settings_anim_seq: 0,
             config,
             active_input: None,
             cursor: 0,
@@ -581,8 +585,33 @@ impl DownloaderApp {
         cx.notify();
     }
 
-    fn toggle_advanced_settings(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.advanced_settings_open = !self.advanced_settings_open;
+    fn toggle_advanced_settings(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.advanced_settings_anim_seq = self.advanced_settings_anim_seq.wrapping_add(1);
+        if self.advanced_settings_open {
+            self.advanced_settings_open = false;
+            self.advanced_settings_closing = true;
+            let seq = self.advanced_settings_anim_seq;
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.advanced_settings_anim_seq == seq && !this.advanced_settings_open {
+                        this.advanced_settings_closing = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.advanced_settings_open = true;
+            self.advanced_settings_closing = false;
+        }
         cx.notify();
     }
 
