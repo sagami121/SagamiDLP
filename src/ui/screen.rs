@@ -1,0 +1,682 @@
+use super::components::{
+    captioned, hint, secondary_button, section_label, status_dot, toggle_switch,
+};
+use super::*;
+use gpui::{SharedString, relative};
+
+type Pick = fn(&mut DownloaderApp, &'static str, &mut Context<DownloaderApp>);
+
+impl Render for DownloaderApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(TEXT))
+            .child(self.header(cx))
+            .child(
+                div()
+                    .id("body")
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .justify_center()
+                    .items_start()
+                    .gap_6()
+                    .p_8()
+                    .child(self.download_card(cx))
+                    .child(self.history_panel(cx)),
+            )
+            .child(self.status_bar())
+    }
+}
+
+impl DownloaderApp {
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tool_color, tool_text) = if self.binaries_ready {
+            (GREEN, "yt-dlp / ffmpeg 準備完了")
+        } else {
+            (RED, "yt-dlp / ffmpeg が見つかりません")
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_8()
+            .h(px(64.0))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(32.0))
+                            .rounded_lg()
+                            .bg(rgb(BLUE))
+                            .text_sm()
+                            .child("S"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_base().child("SagamiDLP"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("YouTube Downloader"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .h(px(32.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(CARD))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(status_dot(tool_color))
+                            .child(tool_text),
+                    )
+                    .child(
+                        secondary_button("open-folder", "保存先を開く")
+                            .h(px(36.0))
+                            .on_click(cx.listener(Self::open_folder)),
+                    ),
+            )
+    }
+
+    fn status_bar(&self) -> impl IntoElement {
+        let color = if self.status_is_error {
+            RED
+        } else if self.downloading {
+            BLUE
+        } else {
+            GREEN
+        };
+        let message = self.status.lines().next().unwrap_or_default().to_owned();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_8()
+            .h(px(32.0))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap_2()
+                    .child(status_dot(color))
+                    .child(div().truncate().child(message)),
+            )
+            .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+    }
+
+    fn download_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let validation = self.validate();
+        let can_start = validation.is_ok();
+        let audio = self.output_format.is_audio();
+        let url = self.url.trim();
+        let url_invalid = !url.is_empty() && !downloader::has_http_scheme(url);
+        let trim_error = self.trim_error();
+        let blocker = if !url.is_empty() && !url_invalid && trim_error.is_none() {
+            validation.clone().err()
+        } else {
+            None
+        };
+
+        let (label, bg, text, clickable) = if self.downloading {
+            ("ダウンロードを停止", STOP, TEXT, true)
+        } else if can_start {
+            ("ダウンロードを開始", BLUE, TEXT, true)
+        } else {
+            ("ダウンロードを開始", DISABLED, 0x6B7280, false)
+        };
+        let button = div()
+            .id("download-button")
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(48.0))
+            .rounded_lg()
+            .bg(rgb(bg))
+            .text_color(rgb(text))
+            .text_sm()
+            .child(label);
+        let button = if clickable {
+            button
+                .cursor_pointer()
+                .hover(|style| style.opacity(0.9))
+                .on_click(cx.listener(Self::start_download))
+        } else {
+            button.cursor_not_allowed()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(620.0))
+            .gap_5()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(CARD))
+            .p_8()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xl().child("動画をダウンロード"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child("URLを貼り付けて、形式と画質を選ぶだけ"),
+                    ),
+            )
+            // URL
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_label("動画URL"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.input_field(
+                                InputField::Url,
+                                "https://www.youtube.com/watch?v=...",
+                                true,
+                                url_invalid,
+                                cx,
+                            ))
+                            .child(if self.url.is_empty() {
+                                secondary_button("paste-url", "貼り付け")
+                                    .on_click(cx.listener(Self::paste_url))
+                            } else {
+                                secondary_button("clear-url", "クリア")
+                                    .on_click(cx.listener(Self::clear_url))
+                            }),
+                    )
+                    .when(url_invalid, |this| {
+                        this.child(hint(
+                            "http:// または https:// で始まるURLを入力してください",
+                            RED,
+                        ))
+                    }),
+            )
+            // Trimming
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("trim-toggle")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(Self::toggle_trim))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(section_label("トリミング（カット）"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child("指定した範囲だけをダウンロードします"),
+                                    ),
+                            )
+                            .child(toggle_switch(self.trimming_enabled)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .when(!self.trimming_enabled, |this| this.opacity(0.45))
+                            .child(self.input_field(
+                                InputField::TrimStart,
+                                "開始 (例 0:00)",
+                                self.trimming_enabled,
+                                trim_error.is_some(),
+                                cx,
+                            ))
+                            .child(div().text_sm().text_color(rgb(MUTED)).child("～"))
+                            .child(self.input_field(
+                                InputField::TrimEnd,
+                                "終了 (例 0:15)",
+                                self.trimming_enabled,
+                                trim_error.is_some(),
+                                cx,
+                            )),
+                    )
+                    .when_some(trim_error.clone(), |this, message| {
+                        this.child(hint(message, RED))
+                    }),
+            )
+            // Folder
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_label("保存先フォルダ"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.input_field(
+                                InputField::Folder,
+                                "保存先フォルダ",
+                                true,
+                                false,
+                                cx,
+                            ))
+                            .child(
+                                secondary_button("choose-folder", "参照")
+                                    .on_click(cx.listener(Self::choose_folder)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("advanced-settings-toggle")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .p_3()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(FIELD))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(HOVER)))
+                            .on_click(cx.listener(Self::toggle_advanced_settings))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(section_label("詳細設定"))
+                                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                        "{} · {} · {}",
+                                        self.output_format.label(),
+                                        self.video_quality,
+                                        self.video_fps
+                                    ))),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                if self.advanced_settings_open {
+                                    "閉じる"
+                                } else {
+                                    "開く"
+                                },
+                            )),
+                    )
+                    .when(self.advanced_settings_open, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .px_3()
+                                .child(section_label("出力設定"))
+                                .child(captioned(
+                                    "形式",
+                                    self.segmented(
+                                        "format",
+                                        &OutputFormat::LABELS,
+                                        self.output_format.label(),
+                                        true,
+                                        Self::set_format,
+                                        cx,
+                                    ),
+                                ))
+                                .child(captioned(
+                                    if audio {
+                                        "解像度（音声のみでは無効）"
+                                    } else {
+                                        "解像度"
+                                    },
+                                    self.segmented(
+                                        "quality",
+                                        &QUALITY_OPTIONS,
+                                        &self.video_quality,
+                                        !audio,
+                                        Self::set_quality,
+                                        cx,
+                                    ),
+                                ))
+                                .child(captioned(
+                                    "フレームレート",
+                                    self.segmented(
+                                        "fps",
+                                        &FPS_OPTIONS,
+                                        &self.video_fps,
+                                        !audio,
+                                        Self::set_fps,
+                                        cx,
+                                    ),
+                                )),
+                        )
+                    }),
+            )
+            // Action area
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(button)
+                    .when_some(blocker, |this, message| this.child(hint(message, RED)))
+                    .when(self.downloading, |this| this.child(self.progress_card()))
+                    .when_some(self.last_output.clone(), |this, path| {
+                        this.child(self.result_card(path, cx))
+                    })
+                    .when_some(self.error_detail.clone(), |this, detail| {
+                        this.child(self.error_card(detail, cx))
+                    }),
+            )
+    }
+
+    fn segmented(
+        &self,
+        id: &'static str,
+        options: &'static [&'static str],
+        selected: &str,
+        enabled: bool,
+        pick: Pick,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(FIELD))
+            .when(!enabled, |this| this.opacity(0.4))
+            .children(options.iter().copied().enumerate().map(|(index, option)| {
+                let active = option == selected;
+                let segment = div()
+                    .id(SharedString::from(format!("{id}-{index}")))
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .h(px(32.0))
+                    .rounded_sm()
+                    .text_sm()
+                    .when(active, |this| this.bg(rgb(BLUE)).text_color(rgb(0xFFFFFF)))
+                    .when(!active, |this| this.text_color(rgb(MUTED)));
+                if enabled {
+                    segment
+                        .cursor_pointer()
+                        .when(!active, |this| this.hover(|style| style.bg(rgb(HOVER))))
+                        .on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| pick(this, option, cx)),
+                        )
+                        .child(option)
+                        .into_any_element()
+                } else {
+                    segment.child(option).into_any_element()
+                }
+            }))
+    }
+
+    fn progress_card(&self) -> impl IntoElement {
+        let (percent, speed, eta, title) = match &self.progress_info {
+            Some(info) => (
+                info.percent,
+                info.speed.clone(),
+                info.eta.clone(),
+                info.title.clone(),
+            ),
+            None => (0, String::new(), String::new(), "接続中…".to_owned()),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(FIELD))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().flex_1().min_w(px(0.0)).truncate().text_sm().child(
+                        if title.is_empty() {
+                            "ダウンロード中".to_owned()
+                        } else {
+                            title
+                        },
+                    ))
+                    .child(div().text_sm().child(format!("{percent}%"))),
+            )
+            .child(
+                div().h(px(6.0)).rounded_full().bg(rgb(BORDER)).child(
+                    div()
+                        .h(px(6.0))
+                        .w(relative(f32::from(percent) / 100.0))
+                        .rounded_full()
+                        .bg(rgb(BLUE)),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("速度 {}", or_dash(&speed)))
+                    .child(format!("残り {}", or_dash(&eta))),
+            )
+    }
+
+    fn result_card(&self, path: PathBuf, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(GREEN_BORDER))
+            .bg(rgb(GREEN_BG))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(status_dot(GREEN))
+                    .child(div().text_sm().child("ダウンロードが完了しました")),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(name),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        secondary_button("reveal-file", "ファイルの場所を開く")
+                            .h(px(36.0))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.reveal(&path, cx)
+                            })),
+                    )
+                    .child(
+                        secondary_button("dismiss-result", "閉じる")
+                            .h(px(36.0))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.last_output = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn error_card(&self, detail: String, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(RED_BORDER))
+            .bg(rgb(RED_BG))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(RED))
+                    .child("ダウンロードに失敗しました"),
+            )
+            .child(
+                div()
+                    .max_h(px(140.0))
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(detail),
+            )
+            .child(
+                secondary_button("dismiss-error", "閉じる")
+                    .h(px(36.0))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.error_detail = None;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn history_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let history = &self.config.history;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(300.0))
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(CARD))
+            .p_5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_base().child("最近のダウンロード"))
+                    .when(!history.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id("clear-history")
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgb(TEXT)))
+                                .on_click(cx.listener(Self::clear_history))
+                                .child("消去"),
+                        )
+                    }),
+            )
+            .when(history.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("完了したダウンロードがここに表示されます"),
+                )
+            })
+            .children(history.iter().enumerate().map(|(index, entry)| {
+                let path = entry.path.clone();
+                let folder = entry
+                    .path
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                div()
+                    .id(SharedString::from(format!("history-{index}")))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.reveal(&path, cx)),
+                    )
+                    .child(div().truncate().text_sm().child(entry.title.clone()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(folder),
+                    )
+            }))
+    }
+}
+
+fn or_dash(value: &str) -> &str {
+    if value.is_empty() { "—" } else { value }
+}

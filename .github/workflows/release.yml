@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  WIX_VERSION: 5.0.2
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version and binary name
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(?<version>\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+            throw "Tag '$tag' must look like v1.2.3 or v1.2.3-rc.1"
+          }
+          $msiVersion = $Matches['version']
+
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $pkg = $meta.packages | Select-Object -First 1
+          $bin = $pkg.targets | Where-Object { $_.kind -contains 'bin' } | Select-Object -First 1
+          if (-not $bin) { throw "No binary target found in Cargo.toml" }
+
+          $cargoVersion = $pkg.version -replace '[-+].*$', ''
+          if ($cargoVersion -ne $msiVersion) {
+            throw "Tag version ($msiVersion) does not match Cargo.toml version ($cargoVersion). Update Cargo.toml before tagging."
+          }
+
+          $exeName = "$($bin.name).exe"
+          $exePath = Join-Path $meta.target_directory "release\$exeName"
+          $isPre = if ($tag -match '^v\d+\.\d+\.\d+-') { 'true' } else { 'false' }
+
+          "tag=$tag"             >> $env:GITHUB_OUTPUT
+          "version=$msiVersion"  >> $env:GITHUB_OUTPUT
+          "exe_name=$exeName"    >> $env:GITHUB_OUTPUT
+          "exe_path=$exePath"    >> $env:GITHUB_OUTPUT
+          "prerelease=$isPre"    >> $env:GITHUB_OUTPUT
+
+      - name: Prepare yt-dlp and ffmpeg (bin/)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+
+          if (-not (Test-Path bin/yt-dlp.exe)) {
+            Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile bin/yt-dlp.exe
+          }
+
+          if (-not (Test-Path bin/ffmpeg.exe)) {
+            # GPL build: トリミング時のH.264再エンコードに必要
+            $zip = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+            Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip" -OutFile $zip
+            $dir = Join-Path $env:RUNNER_TEMP "ffmpeg"
+            Expand-Archive -Path $zip -DestinationPath $dir -Force
+            $ffmpeg = Get-ChildItem -Path $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+            if (-not $ffmpeg) { throw "ffmpeg.exe not found in archive" }
+            Copy-Item $ffmpeg.FullName bin/ffmpeg.exe
+          }
+
+          Get-ChildItem bin | Format-Table Name, Length
+
+      - name: Build (release)
+        run: cargo build --release --locked
+
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add --global "WixToolset.UI.wixext/$env:WIX_VERSION"
+
+      - name: Build MSI installer
+        id: msi
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $msi = "dist/SagamiDLP-${{ steps.meta.outputs.version }}-Windows-Setup.msi"
+          wix build installer/main.wxs `
+            -arch x64 `
+            -ext WixToolset.UI.wixext `
+            -d Version=${{ steps.meta.outputs.version }} `
+            -d ExeName=${{ steps.meta.outputs.exe_name }} `
+            -d "ExePath=${{ steps.meta.outputs.exe_path }}" `
+            -d BinDir=bin `
+            -o $msi
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+
+          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLower()
+          "$hash  $(Split-Path $msi -Leaf)" | Out-File -Encoding ascii "$msi.sha256"
+          "msi=$msi" >> $env:GITHUB_OUTPUT
+
+      - name: Upload MSI as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SagamiDLP-msi
+          path: dist/*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: SagamiDLP ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          files: |
+            dist/*.msi
+            dist/*.sha256

@@ -1,0 +1,739 @@
+use gpui::{
+    ClickEvent, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Window, div, prelude::*, px,
+    rgb,
+};
+use sagami_youtube_downloader::{
+    config::{AppConfig, HistoryEntry, OutputFormat},
+    downloader::{self, DownloadEvent, ProgressInfo, RunningDownload},
+    error::AppError,
+};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::mpsc::{self, TryRecvError},
+    time::Duration,
+};
+
+mod components;
+mod screen;
+
+const BACKGROUND: u32 = 0x090A0D;
+const CARD: u32 = 0x17191F;
+const FIELD: u32 = 0x101217;
+const BORDER: u32 = 0x2A2D35;
+const HOVER: u32 = 0x20232B;
+const TEXT: u32 = 0xF3F4F6;
+const MUTED: u32 = 0x9AA0AD;
+const BLUE: u32 = 0x3478F6;
+const STOP: u32 = 0xDC2626;
+const DISABLED: u32 = 0x23262E;
+const SELECTION: u32 = 0x2B4C8C;
+const GREEN: u32 = 0x34D399;
+const GREEN_BG: u32 = 0x0F2A22;
+const GREEN_BORDER: u32 = 0x1F5F46;
+const RED: u32 = 0xF87171;
+const RED_BG: u32 = 0x2A1417;
+const RED_BORDER: u32 = 0x6B2229;
+
+const QUALITY_OPTIONS: [&str; 7] = ["Best", "2160p", "1440p", "1080p", "720p", "480p", "360p"];
+const FPS_OPTIONS: [&str; 4] = ["Any", "60 fps", "30 fps", "24 fps"];
+const MAX_HISTORY: usize = 15;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputField {
+    Url,
+    TrimStart,
+    TrimEnd,
+    Folder,
+}
+
+pub struct DownloaderApp {
+    focus_handle: FocusHandle,
+    config: AppConfig,
+    url: String,
+    trim_start: String,
+    trim_end: String,
+    folder: String,
+    trimming_enabled: bool,
+    video_quality: String,
+    video_fps: String,
+    output_format: OutputFormat,
+    advanced_settings_open: bool,
+    active_input: Option<InputField>,
+    cursor: usize,
+    selecting_all: bool,
+    binaries_ready: bool,
+    downloading: bool,
+    progress_info: Option<ProgressInfo>,
+    status: String,
+    status_is_error: bool,
+    error_detail: Option<String>,
+    last_output: Option<PathBuf>,
+    running_download: Option<RunningDownload>,
+}
+
+impl DownloaderApp {
+    pub fn new(cx: &mut Context<Self>, config: AppConfig) -> Self {
+        let binaries_ready = downloader::binaries_ready();
+        Self {
+            focus_handle: cx.focus_handle(),
+            url: String::new(),
+            trim_start: config.trim_start.clone(),
+            trim_end: config.trim_end.clone(),
+            folder: config.download_directory.to_string_lossy().into_owned(),
+            trimming_enabled: config.trim_enabled,
+            video_quality: config.video_quality.clone(),
+            video_fps: config.video_fps.clone(),
+            output_format: config.output_format,
+            advanced_settings_open: false,
+            config,
+            active_input: None,
+            cursor: 0,
+            selecting_all: false,
+            binaries_ready,
+            downloading: false,
+            progress_info: None,
+            status: if binaries_ready {
+                "準備完了".to_owned()
+            } else {
+                "yt-dlp または ffmpeg が見つかりません".to_owned()
+            },
+            status_is_error: !binaries_ready,
+            error_detail: None,
+            last_output: None,
+            running_download: None,
+        }
+    }
+
+    // ---------- 入力欄 ----------
+
+    fn field_value(&self, field: InputField) -> &str {
+        match field {
+            InputField::Url => &self.url,
+            InputField::TrimStart => &self.trim_start,
+            InputField::TrimEnd => &self.trim_end,
+            InputField::Folder => &self.folder,
+        }
+    }
+
+    fn field_value_mut(&mut self, field: InputField) -> &mut String {
+        match field {
+            InputField::Url => &mut self.url,
+            InputField::TrimStart => &mut self.trim_start,
+            InputField::TrimEnd => &mut self.trim_end,
+            InputField::Folder => &mut self.folder,
+        }
+    }
+
+    fn field_order(&self) -> Vec<InputField> {
+        let mut order = vec![InputField::Url];
+        if self.trimming_enabled {
+            order.extend([InputField::TrimStart, InputField::TrimEnd]);
+        }
+        order.push(InputField::Folder);
+        order
+    }
+
+    fn focus_input(&mut self, field: InputField, cx: &mut Context<Self>) {
+        self.active_input = Some(field);
+        self.cursor = self.field_value(field).len();
+        self.selecting_all = false;
+        cx.notify();
+    }
+
+    fn type_into(&mut self, field: InputField, text: &str, cx: &mut Context<Self>) {
+        let selecting_all = self.selecting_all;
+        let mut cursor = self.cursor;
+        self.selecting_all = false;
+        let value = self.field_value_mut(field);
+        if selecting_all {
+            value.clear();
+            cursor = 0;
+        }
+        cursor = cursor.min(value.len());
+        while !value.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        value.insert_str(cursor, text);
+        self.cursor = cursor + text.len();
+        if field != InputField::Url {
+            self.persist_settings();
+        }
+        cx.notify();
+    }
+
+    fn handle_key(
+        &mut self,
+        field: InputField,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("a") {
+            self.selecting_all = true;
+            cx.notify();
+            return;
+        }
+        if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.type_into(field, &text.replace(['\r', '\n'], " "), cx);
+            }
+            return;
+        }
+
+        match key.to_ascii_lowercase().as_str() {
+            "enter" => self.begin_download(window, cx),
+            "escape" => {
+                self.active_input = None;
+                self.selecting_all = false;
+                cx.notify();
+            }
+            "tab" => {
+                let order = self.field_order();
+                let position = order.iter().position(|item| *item == field).unwrap_or(0);
+                self.focus_input(order[(position + 1) % order.len()], cx);
+            }
+            "backspace" => {
+                let selecting_all = self.selecting_all;
+                let mut cursor = self.cursor;
+                self.selecting_all = false;
+                let value = self.field_value_mut(field);
+                if selecting_all {
+                    value.clear();
+                    cursor = 0;
+                } else if cursor > 0 {
+                    let start = value[..cursor]
+                        .char_indices()
+                        .last()
+                        .map_or(0, |(index, _)| index);
+                    value.replace_range(start..cursor, "");
+                    cursor = start;
+                }
+                self.cursor = cursor;
+                if field != InputField::Url {
+                    self.persist_settings();
+                }
+                cx.notify();
+            }
+            "delete" => {
+                let selecting_all = self.selecting_all;
+                let cursor = self.cursor;
+                self.selecting_all = false;
+                let value = self.field_value_mut(field);
+                if selecting_all {
+                    value.clear();
+                    self.cursor = 0;
+                } else if cursor < value.len() {
+                    let end = cursor + value[cursor..].chars().next().map_or(0, char::len_utf8);
+                    value.replace_range(cursor..end, "");
+                }
+                if field != InputField::Url {
+                    self.persist_settings();
+                }
+                cx.notify();
+            }
+            "left" => {
+                let value = self.field_value(field);
+                self.cursor = value[..self.cursor.min(value.len())]
+                    .char_indices()
+                    .last()
+                    .map_or(0, |(index, _)| index);
+                self.selecting_all = false;
+                cx.notify();
+            }
+            "right" => {
+                let value = self.field_value(field);
+                let cursor = self.cursor.min(value.len());
+                self.cursor = cursor + value[cursor..].chars().next().map_or(0, char::len_utf8);
+                self.selecting_all = false;
+                cx.notify();
+            }
+            "home" => {
+                self.cursor = 0;
+                self.selecting_all = false;
+                cx.notify();
+            }
+            "end" => {
+                self.cursor = self.field_value(field).len();
+                self.selecting_all = false;
+                cx.notify();
+            }
+            _ => {
+                if !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && let Some(text) = event.keystroke.key_char.as_deref()
+                    && !text.chars().any(char::is_control)
+                {
+                    self.type_into(field, text, cx);
+                }
+            }
+        }
+    }
+
+    fn input_field(
+        &self,
+        field: InputField,
+        placeholder: &'static str,
+        enabled: bool,
+        invalid: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let value = self.field_value(field);
+        let active = enabled && self.active_input == Some(field);
+        let foreground = if enabled { TEXT } else { 0x727987 };
+        let mut cursor = self.cursor.min(value.len());
+        while !value.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+
+        let content = if active && self.selecting_all && !value.is_empty() {
+            div()
+                .bg(rgb(SELECTION))
+                .child(value.to_owned())
+                .into_any_element()
+        } else if active {
+            div()
+                .flex()
+                .items_center()
+                .child(value[..cursor].to_owned())
+                .child(div().w(px(1.5)).h(px(18.0)).bg(rgb(BLUE)))
+                .child(value[cursor..].to_owned())
+                .when(value.is_empty(), |this| {
+                    this.child(div().text_color(rgb(MUTED)).child(placeholder))
+                })
+                .into_any_element()
+        } else if value.is_empty() {
+            div()
+                .text_color(rgb(MUTED))
+                .child(placeholder)
+                .into_any_element()
+        } else {
+            div().child(value.to_owned()).into_any_element()
+        };
+
+        div()
+            .id(match field {
+                InputField::Url => "url-input",
+                InputField::TrimStart => "trim-start-input",
+                InputField::TrimEnd => "trim-end-input",
+                InputField::Folder => "folder-input",
+            })
+            .flex()
+            .flex_1()
+            .items_center()
+            .h(px(42.0))
+            .px_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if invalid {
+                RED
+            } else if active {
+                BLUE
+            } else {
+                BORDER
+            }))
+            .bg(rgb(FIELD))
+            .text_sm()
+            .text_color(rgb(foreground))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .cursor_text()
+            .when(enabled, |this| {
+                this.track_focus(&self.focus_handle)
+                    .on_click(cx.listener(move |this, _, _, cx| this.focus_input(field, cx)))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.handle_key(field, event, window, cx)
+                    }))
+            })
+            .child(content)
+    }
+
+    // ---------- ボタン操作 ----------
+
+    fn paste_url(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match cx.read_from_clipboard().and_then(|item| item.text()) {
+            Some(url) => {
+                self.url = url.trim().to_owned();
+                self.cursor = self.url.len();
+                self.status = "URLを貼り付けました".to_owned();
+                self.status_is_error = false;
+            }
+            None => {
+                self.status = "クリップボードにテキストがありません".to_owned();
+                self.status_is_error = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_url(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.url.clear();
+        self.cursor = 0;
+        cx.notify();
+    }
+
+    fn choose_folder(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("保存先フォルダを選択".into()),
+        });
+        self.status = "保存先フォルダを選択してください".to_owned();
+        self.status_is_error = false;
+        cx.notify();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let outcome: Result<Option<PathBuf>, String> = match receiver.await {
+                Ok(Ok(Some(paths))) => Ok(paths.into_iter().next()),
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(error)) => Err(format!("フォルダ選択に失敗しました: {error}")),
+                Err(error) => Err(format!("フォルダ選択の応答を取得できません: {error}")),
+            };
+            let update = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Some(path)) => {
+                        this.folder = path.to_string_lossy().into_owned();
+                        this.status = "保存先を更新しました".to_owned();
+                        this.status_is_error = false;
+                        this.persist_settings();
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        this.status = message;
+                        this.status_is_error = true;
+                    }
+                }
+                cx.notify();
+            });
+            if let Err(error) = update {
+                tracing::warn!(%error, "Could not apply folder picker result");
+            }
+        });
+        task.detach();
+    }
+
+    fn open_folder(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let folder = PathBuf::from(self.folder.trim());
+        match open_in_file_manager(&folder, false) {
+            Ok(_) => {
+                self.status = "保存先フォルダを開きました".to_owned();
+                self.status_is_error = false;
+            }
+            Err(error) => {
+                self.status = format!("保存先フォルダを開けません: {error}");
+                self.status_is_error = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Err(error) = open_in_file_manager(path, true) {
+            self.status = format!("ファイルの場所を開けません: {error}");
+            self.status_is_error = true;
+            cx.notify();
+        }
+    }
+
+    fn clear_history(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.config.history.clear();
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn toggle_advanced_settings(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.advanced_settings_open = !self.advanced_settings_open;
+        cx.notify();
+    }
+
+    fn set_quality(&mut self, value: &'static str, cx: &mut Context<Self>) {
+        self.video_quality = value.to_owned();
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn set_fps(&mut self, value: &'static str, cx: &mut Context<Self>) {
+        self.video_fps = value.to_owned();
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn set_format(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        if let Some(format) = OutputFormat::from_label(label) {
+            self.output_format = format;
+            self.persist_settings();
+            cx.notify();
+        }
+    }
+
+    fn toggle_trim(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.trimming_enabled = !self.trimming_enabled;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    // ---------- 検証 ----------
+
+    fn parse_trim(&self) -> Result<(String, String), String> {
+        let start = self.trim_start.trim();
+        let end = self.trim_end.trim();
+        let start_seconds =
+            downloader::parse_time(start).map_err(|error| format!("開始時間: {error}"))?;
+        let end_seconds =
+            downloader::parse_time(end).map_err(|error| format!("終了時間: {error}"))?;
+        if end_seconds <= start_seconds {
+            return Err("終了時間は開始時間より後にしてください".to_owned());
+        }
+        Ok((start.to_owned(), end.to_owned()))
+    }
+
+    fn trim_error(&self) -> Option<String> {
+        if self.trimming_enabled {
+            self.parse_trim().err()
+        } else {
+            None
+        }
+    }
+
+    /// 開始できる状態なら `Ok(トリミング範囲)`、できないなら理由を返す。
+    fn validate(&self) -> Result<Option<(String, String)>, String> {
+        let url = self.url.trim();
+        if url.is_empty() {
+            return Err("URLを入力してください".to_owned());
+        }
+        if !downloader::has_http_scheme(url) {
+            return Err("有効な動画URLを入力してください（https:// または http://）".to_owned());
+        }
+        let trim = if self.trimming_enabled {
+            Some(self.parse_trim()?)
+        } else {
+            None
+        };
+        if self.folder.trim().is_empty() {
+            return Err("保存先フォルダを指定してください".to_owned());
+        }
+        if !self.binaries_ready {
+            return Err(AppError::MissingBinary("yt-dlp / ffmpeg").to_string());
+        }
+        Ok(trim)
+    }
+
+    // ---------- ダウンロード ----------
+
+    fn start_download(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.downloading {
+            self.cancel_download(cx);
+        } else {
+            self.begin_download(window, cx);
+        }
+    }
+
+    fn begin_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.downloading {
+            return;
+        }
+        let trim = match self.validate() {
+            Ok(trim) => trim,
+            Err(message) => {
+                self.set_error(&message, cx);
+                return;
+            }
+        };
+
+        let url = self.url.trim().to_owned();
+        let folder = PathBuf::from(self.folder.trim());
+        let trim_refs = trim
+            .as_ref()
+            .map(|(start, end)| (start.as_str(), end.as_str()));
+        let (sender, receiver) = mpsc::channel();
+        match downloader::start(
+            &url,
+            &folder,
+            &self.video_quality,
+            fps_value(&self.video_fps),
+            self.output_format,
+            trim_refs,
+            sender,
+        ) {
+            Ok(running) => self.running_download = Some(running),
+            Err(error) => {
+                self.set_error(&error.to_string(), cx);
+                return;
+            }
+        }
+
+        self.downloading = true;
+        self.progress_info = None;
+        self.last_output = None;
+        self.error_detail = None;
+        self.status = "ダウンロード中".to_owned();
+        self.status_is_error = false;
+        self.active_input = None;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let event = match receiver.try_recv() {
+                    Ok(event) => event,
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        let update = this.update(cx, |this, cx| {
+                            this.downloading = false;
+                            this.running_download = None;
+                            this.set_error("ダウンロード処理が予期せず終了しました", cx);
+                        });
+                        if let Err(error) = update {
+                            tracing::warn!(%error, "Could not report download worker failure");
+                        }
+                        break;
+                    }
+                };
+                let finished = matches!(event, DownloadEvent::Finished(_));
+                if let Err(error) = this.update(cx, |this, cx| this.handle_event(event, cx)) {
+                    tracing::warn!(%error, "Could not update download progress");
+                    break;
+                }
+                if finished {
+                    break;
+                }
+            }
+        });
+        task.detach();
+    }
+
+    fn handle_event(&mut self, event: DownloadEvent, cx: &mut Context<Self>) {
+        match event {
+            DownloadEvent::Progress(info) => self.progress_info = Some(info),
+            DownloadEvent::Finished(result) => {
+                self.downloading = false;
+                self.running_download = None;
+                self.progress_info = None;
+                match result {
+                    Ok(path) => {
+                        self.status = "ダウンロードが完了しました".to_owned();
+                        self.status_is_error = false;
+                        self.push_history(&path);
+                        self.last_output = Some(path);
+                    }
+                    Err(AppError::Cancelled) => {
+                        self.status = "ダウンロードをキャンセルしました".to_owned();
+                        self.status_is_error = false;
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        self.status = message.lines().next().unwrap_or_default().to_owned();
+                        self.status_is_error = true;
+                        self.error_detail = Some(message);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn push_history(&mut self, path: &Path) {
+        let title = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        self.config.history.retain(|entry| entry.path != path);
+        self.config.history.insert(
+            0,
+            HistoryEntry {
+                path: path.to_path_buf(),
+                title,
+            },
+        );
+        self.config.history.truncate(MAX_HISTORY);
+        self.persist_settings();
+    }
+
+    fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(download) = &self.running_download {
+            download
+                .cancel_requested
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let child = download.child.clone();
+            let result = child
+                .lock()
+                .map_err(|_| "ダウンロードプロセスを停止できません".to_owned())
+                .and_then(|mut child| child.kill().map_err(|error| error.to_string()));
+            match result {
+                Ok(()) => {
+                    self.status = "ダウンロードを停止しています".to_owned();
+                    self.status_is_error = false;
+                    cx.notify();
+                }
+                Err(error) => self.set_error(&format!("停止できませんでした: {error}"), cx),
+            }
+        }
+    }
+
+    fn set_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.status = message.to_owned();
+        self.status_is_error = true;
+        cx.notify();
+    }
+
+    fn persist_settings(&mut self) {
+        self.config.download_directory = PathBuf::from(self.folder.trim());
+        self.config.video_quality = self.video_quality.clone();
+        self.config.video_fps = self.video_fps.clone();
+        self.config.output_format = self.output_format;
+        self.config.trim_enabled = self.trimming_enabled;
+        self.config.trim_start = self.trim_start.clone();
+        self.config.trim_end = self.trim_end.clone();
+        if let Err(error) = self.config.save() {
+            self.status = format!("設定を保存できません: {error}");
+            self.status_is_error = true;
+        }
+    }
+}
+
+fn fps_value(value: &str) -> &str {
+    value.strip_suffix(" fps").unwrap_or(value)
+}
+
+/// ファイルマネージャでフォルダを開く。`select` が true ならファイルを選択状態で表示する。
+fn open_in_file_manager(path: &Path, select: bool) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        let path = path.canonicalize()?;
+        if (select && !path.is_file()) || (!select && !path.is_dir()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("対象のパスが見つかりません: {}", path.display()),
+            ));
+        }
+        let mut command = Command::new("explorer.exe");
+        if select {
+            command.arg("/select,").arg(&path);
+        } else {
+            command.arg(&path);
+        }
+        command.spawn()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = Command::new("open");
+        if select {
+            command.arg("-R");
+        }
+        command.arg(path).spawn()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if select {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        Command::new("xdg-open").arg(target).spawn()
+    }
+}

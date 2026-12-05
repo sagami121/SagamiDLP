@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SagamiDLP MSI installer (WiX Toolset v5)
+  ビルド時に次の変数を -d で渡します:
+    Version  : x.y.z 形式のバージョン
+    ExeName  : アプリの実行ファイル名 (例: sagami-youtube-downloader.exe)
+    ExePath  : ビルド済み実行ファイルのフルパス
+    BinDir   : yt-dlp.exe / ffmpeg.exe を含むフォルダ
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="SagamiDLP"
+           Manufacturer="sagami121"
+           Version="$(Version)"
+           UpgradeCode="6F1D2B8A-4C3E-4A57-9B21-7D5E8A0C93F4"
+           Scope="perMachine"
+           Language="1041"
+           Codepage="932">
+
+    <!-- 同じ UpgradeCode の旧バージョンを自動で置き換える -->
+    <MajorUpgrade DowngradeErrorMessage="より新しいバージョンの SagamiDLP が既にインストールされています。" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/sagami121/Sagami-Youtube-Downloader" />
+
+    <!-- インストール先: C:\Program Files\SagamiDLP (bin\ に yt-dlp / ffmpeg) -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="SagamiDLP">
+        <Directory Id="BinFolder" Name="bin" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="SagamiDLP" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="AppFiles">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="MainExe" Source="$(ExePath)" Name="$(ExeName)" />
+      </Component>
+      <Component Directory="BinFolder">
+        <File Id="YtDlpExe" Source="$(BinDir)\yt-dlp.exe" Name="yt-dlp.exe" />
+      </Component>
+      <Component Directory="BinFolder">
+        <File Id="FfmpegExe" Source="$(BinDir)\ffmpeg.exe" Name="ffmpeg.exe" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- スタートメニューのショートカット -->
+    <ComponentGroup Id="Shortcuts">
+      <Component Directory="AppMenuFolder">
+        <Shortcut Id="AppStartMenuShortcut"
+                  Name="SagamiDLP"
+                  Description="SagamiDLP"
+                  Target="[#MainExe]"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveAppMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\SagamiDLP" Name="StartMenuShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="SagamiDLP" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentGroupRef Id="Shortcuts" />
+    </Feature>
+
+    <!-- インストール先を選べる標準UI (ライセンス同意画面は省略) -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="1" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="1" />
+    </UI>
+  </Package>
+</Wix>

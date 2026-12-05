@@ -1,0 +1,173 @@
+use crate::error::AppError;
+use serde::{Deserialize, Serialize};
+use std::{fs, io::ErrorKind, path::PathBuf};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    #[default]
+    Mp4,
+    Mkv,
+    Mp3,
+    M4a,
+}
+
+impl OutputFormat {
+    pub const LABELS: [&'static str; 4] = ["MP4", "MKV", "MP3", "M4A"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::Mp3 => "mp3",
+            Self::M4a => "m4a",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Mkv => "MKV",
+            Self::Mp3 => "MP3",
+            Self::M4a => "M4A",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "MP4" => Some(Self::Mp4),
+            "MKV" => Some(Self::Mkv),
+            "MP3" => Some(Self::Mp3),
+            "M4A" => Some(Self::M4a),
+            _ => None,
+        }
+    }
+
+    pub fn is_audio(self) -> bool {
+        matches!(self, Self::Mp3 | Self::M4a)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HistoryEntry {
+    pub path: PathBuf,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub download_directory: PathBuf,
+    pub video_quality: String,
+    pub video_fps: String,
+    pub output_format: OutputFormat,
+    pub trim_enabled: bool,
+    pub trim_start: String,
+    pub trim_end: String,
+    // TOMLではテーブル配列は最後に置く必要があるため、必ず末尾に定義する
+    pub history: Vec<HistoryEntry>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let download_directory = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+            .join("Videos");
+
+        Self {
+            download_directory,
+            video_quality: "1080p".to_owned(),
+            video_fps: "60 fps".to_owned(),
+            output_format: OutputFormat::Mp4,
+            trim_enabled: false,
+            trim_start: "0:00".to_owned(),
+            trim_end: "0:15".to_owned(),
+            history: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load() -> Result<Self, AppError> {
+        let path = config_path()?;
+        match fs::read_to_string(&path) {
+            Ok(contents) => toml::from_str(&contents).map_err(|source| AppError::ParseConfig {
+                path,
+                source: Box::new(source),
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(source) => Err(AppError::ReadConfig { path, source }),
+        }
+    }
+
+    pub fn save(&self) -> Result<(), AppError> {
+        let path = config_path()?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| AppError::InvalidConfigPath(path.clone()))?;
+        fs::create_dir_all(parent).map_err(|source| AppError::CreateConfigDirectory {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+
+        let contents = toml::to_string_pretty(self)
+            .map_err(|source| AppError::SerializeConfig(Box::new(source)))?;
+        fs::write(&path, contents).map_err(|source| AppError::WriteConfig { path, source })
+    }
+}
+
+fn config_path() -> Result<PathBuf, AppError> {
+    dirs::config_dir()
+        .map(|path| path.join("SagamiDLP").join("config.toml"))
+        .ok_or(AppError::ConfigDirectoryUnavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppConfig, HistoryEntry, OutputFormat};
+    use std::path::PathBuf;
+
+    #[test]
+    fn toml_round_trip_preserves_user_settings() {
+        let settings = AppConfig {
+            video_quality: "720p".to_owned(),
+            video_fps: "30 fps".to_owned(),
+            trim_enabled: true,
+            output_format: OutputFormat::Mp3,
+            history: vec![HistoryEntry {
+                path: PathBuf::from("clip.mp3"),
+                title: "clip.mp3".to_owned(),
+            }],
+            ..AppConfig::default()
+        };
+        let serialized = toml::to_string(&settings).expect("settings should serialize");
+        let parsed: AppConfig = toml::from_str(&serialized).expect("settings should parse");
+
+        assert_eq!(parsed.video_quality, "720p");
+        assert_eq!(parsed.video_fps, "30 fps");
+        assert!(parsed.trim_enabled);
+        assert_eq!(parsed.output_format, OutputFormat::Mp3);
+        assert_eq!(parsed.history.len(), 1);
+    }
+
+    #[test]
+    fn missing_fields_use_the_current_ui_defaults() {
+        let parsed: AppConfig = toml::from_str("").expect("empty config should use defaults");
+
+        assert_eq!(parsed.video_quality, "1080p");
+        assert_eq!(parsed.video_fps, "60 fps");
+        assert!(!parsed.trim_enabled);
+        assert!(parsed.history.is_empty());
+    }
+
+    #[test]
+    fn format_labels_round_trip() {
+        for label in OutputFormat::LABELS {
+            assert_eq!(
+                OutputFormat::from_label(label).map(OutputFormat::label),
+                Some(label)
+            );
+        }
+    }
+}
