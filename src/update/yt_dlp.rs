@@ -1,11 +1,13 @@
 use crate::{
-    downloader::{decode_process_output, find_binary},
+    downloader::{decode_process_output, find_binary, user_bin_dir},
     error::AppError,
 };
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
-    process::{Command, Stdio},
+    fs,
+    path::{Path, PathBuf},
+    process::{self, Command, Stdio},
     sync::mpsc::Sender,
     thread,
 };
@@ -18,7 +20,8 @@ pub struct UpdateResult {
 
 pub fn start_update(events: Sender<Result<UpdateResult, AppError>>) -> Result<(), AppError> {
     let yt_dlp = find_binary("yt-dlp").ok_or(AppError::MissingBinary("yt-dlp.exe"))?;
-    tracing::info!("Starting yt-dlp update");
+    let yt_dlp = ensure_writable_yt_dlp(&yt_dlp)?;
+    tracing::info!(path = %yt_dlp.display(), "Starting yt-dlp update");
 
     let mut command = Command::new(&yt_dlp);
     command
@@ -54,6 +57,46 @@ pub fn start_update(events: Sender<Result<UpdateResult, AppError>>) -> Result<()
     });
 
     Ok(())
+}
+
+fn ensure_writable_yt_dlp(current: &Path) -> Result<PathBuf, AppError> {
+    if current.parent().is_some_and(is_dir_writable) {
+        return Ok(current.to_path_buf());
+    }
+
+    let Some(target_dir) = user_bin_dir() else {
+        return Ok(current.to_path_buf());
+    };
+    fs::create_dir_all(&target_dir).map_err(|source| AppError::CreateDirectory {
+        path: target_dir.clone(),
+        source,
+    })?;
+    let file_name = current
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("yt-dlp.exe"));
+    let target = target_dir.join(file_name);
+    fs::copy(current, &target).map_err(AppError::SpawnDownloader)?;
+    tracing::info!(
+        source = %current.display(),
+        target = %target.display(),
+        "Copied yt-dlp to user-writable directory for update"
+    );
+    Ok(target)
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".sagami-write-test-{}", process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn parse_update_output(

@@ -673,15 +673,7 @@ impl DownloaderApp {
 
     fn cancel_download(&mut self, cx: &mut Context<Self>) {
         if let Some(download) = &self.running_download {
-            download
-                .cancel_requested
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            let child = download.child.clone();
-            let result = child
-                .lock()
-                .map_err(|_| "ダウンロードプロセスを停止できません".to_owned())
-                .and_then(|mut child| child.kill().map_err(|error| error.to_string()));
-            match result {
+            match download.cancel() {
                 Ok(()) => {
                     self.status = "ダウンロードを停止しています".to_owned();
                     self.status_is_error = false;

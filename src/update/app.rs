@@ -1,6 +1,7 @@
 use crate::{downloader::decode_process_output, error::AppError};
 use std::{
     cmp::Ordering,
+    env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::Sender,
@@ -44,8 +45,31 @@ impl Ord for SemVer {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Greater,
                 (Some(_), None) => Ordering::Less,
-                (Some(left), Some(right)) => left.cmp(right),
+                (Some(left), Some(right)) => compare_prerelease(left, right),
             })
+    }
+}
+
+fn compare_prerelease(left: &str, right: &str) -> Ordering {
+    let mut left_parts = left.split('.');
+    let mut right_parts = right.split('.');
+    loop {
+        match (left_parts.next(), right_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(l), Some(r)) => {
+                let ord = match (l.parse::<u64>(), r.parse::<u64>()) {
+                    (Ok(ln), Ok(rn)) => ln.cmp(&rn),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => l.cmp(r),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
     }
 }
 
@@ -57,6 +81,7 @@ impl PartialOrd for SemVer {
 
 pub fn check_for_update(events: Sender<Result<AppUpdateStatus, AppError>>) {
     thread::spawn(move || {
+        cleanup_update_dir();
         let result = run_update_check();
         match &result {
             Ok(AppUpdateStatus::UpToDate { current_version }) => {
@@ -87,13 +112,41 @@ pub fn download_and_prepare_installer(
 
 pub fn launch_installer(msi_path: &Path) -> Result<(), AppError> {
     tracing::info!(path = %msi_path.display(), "Launching MSI installer");
-    Command::new("msiexec")
-        .arg("/i")
-        .arg(msi_path)
-        .arg("/passive")
-        .spawn()
-        .map_err(AppError::SpawnInstaller)?;
+    let exe_path = env::current_exe().ok();
+    let script = r#"
+$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', $env:SAGAMI_MSI_PATH, '/passive' -PassThru -Wait
+if (($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) -and $env:SAGAMI_EXE_PATH -and (Test-Path -LiteralPath $env:SAGAMI_EXE_PATH)) {
+    Start-Process -FilePath $env:SAGAMI_EXE_PATH
+}
+"#;
+    let mut command = powershell_command(script);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("SAGAMI_MSI_PATH", msi_path)
+        .env(
+            "SAGAMI_EXE_PATH",
+            exe_path
+                .as_deref()
+                .map(|path| path.as_os_str())
+                .unwrap_or_default(),
+        );
+    command.spawn().map_err(AppError::SpawnInstaller)?;
     Ok(())
+}
+
+fn cleanup_update_dir() {
+    let dir = env::temp_dir().join("SagamiDLP-update");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn run_update_check() -> Result<AppUpdateStatus, AppError> {
@@ -299,6 +352,7 @@ mod tests {
     fn compares_release_versions() {
         assert!(is_newer_version("0.1.0", "v0.2.0").unwrap());
         assert!(is_newer_version("0.2.0-rc.1", "v0.2.0").unwrap());
+        assert!(is_newer_version("0.2.0-rc.2", "v0.2.0-rc.10").unwrap());
         assert!(!is_newer_version("0.2.0", "v0.2.0").unwrap());
         assert!(!is_newer_version("0.3.0", "v0.2.9").unwrap());
     }

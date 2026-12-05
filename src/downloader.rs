@@ -32,6 +32,36 @@ pub struct RunningDownload {
     pub cancel_requested: Arc<AtomicBool>,
 }
 
+impl RunningDownload {
+    pub fn cancel(&self) -> Result<(), AppError> {
+        self.cancel_requested.store(true, Ordering::Relaxed);
+        let mut child = self
+            .child
+            .lock()
+            .map_err(|_| AppError::ProcessStatePoisoned)?;
+        terminate_process_tree(&mut child).map_err(AppError::TerminateProcess)
+    }
+}
+
+fn terminate_process_tree(child: &mut Child) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let mut command = Command::new("taskkill");
+        command
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000);
+        if let Ok(status) = command.status()
+            && status.success()
+        {
+            return Ok(());
+        }
+    }
+    child.kill()
+}
+
 pub fn binaries_ready() -> bool {
     find_binary("yt-dlp").is_some() && find_binary("ffmpeg").is_some()
 }
@@ -433,6 +463,10 @@ fn build_args(
     args
 }
 
+pub(crate) fn user_bin_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|dir| dir.join("SagamiDLP").join("bin"))
+}
+
 pub(crate) fn find_binary(name: &str) -> Option<PathBuf> {
     let executable = if cfg!(windows) {
         format!("{name}.exe")
@@ -440,6 +474,10 @@ pub(crate) fn find_binary(name: &str) -> Option<PathBuf> {
         name.to_owned()
     };
     let mut candidates = Vec::new();
+
+    if let Some(directory) = user_bin_dir() {
+        candidates.push(directory.join(&executable));
+    }
 
     if let Ok(current_exe) = env::current_exe()
         && let Some(directory) = current_exe.parent()
