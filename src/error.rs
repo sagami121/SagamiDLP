@@ -51,6 +51,15 @@ pub enum AppError {
     #[error("yt-dlp の更新に失敗しました (終了コード {code:?})。\n{output}")]
     UpdateFailed { code: Option<i32>, output: String },
 
+    #[error("アプリの更新確認に失敗しました: {0}")]
+    AppUpdateCheckFailed(String),
+
+    #[error("アップデータのダウンロードに失敗しました: {0}")]
+    AppUpdateDownloadFailed(String),
+
+    #[error("インストーラーを起動できません: {0}")]
+    SpawnInstaller(#[source] io::Error),
+
     #[error("出力先を読み取れません: {0}")]
     ReadOutputDirectory(#[source] io::Error),
 

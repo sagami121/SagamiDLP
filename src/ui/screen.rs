@@ -7,7 +7,8 @@ use gpui::{SharedString, relative};
 type Pick = fn(&mut DownloaderApp, &'static str, &mut Context<DownloaderApp>);
 
 impl Render for DownloaderApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_startup_update_check(window, cx);
         div()
             .flex()
             .flex_col()
@@ -40,7 +41,7 @@ impl DownloaderApp {
         } else {
             (RED, "yt-dlp / ffmpeg が見つかりません")
         };
-        let can_update = !self.downloading && !self.updating_yt_dlp;
+        let can_update = !self.downloading && !self.updating_yt_dlp && !self.updating_app;
         let update_label = if self.updating_yt_dlp {
             "更新中..."
         } else {
@@ -67,6 +68,59 @@ impl DownloaderApp {
                 .cursor_not_allowed()
                 .opacity(0.6)
                 .child(update_label)
+        };
+        let can_update_app = !self.downloading
+            && !self.updating_yt_dlp
+            && !self.checking_app_update
+            && !self.updating_app;
+        let app_update_label = if self.updating_app {
+            "アプリ更新中...".to_owned()
+        } else if self.checking_app_update {
+            "確認中...".to_owned()
+        } else if let Some(release) = &self.available_app_update {
+            format!("{} に更新", release.tag)
+        } else {
+            "アプリ更新".to_owned()
+        };
+        let app_update_button = if can_update_app {
+            if self.available_app_update.is_some() {
+                div()
+                    .id("update-app")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(36.0))
+                    .px_4()
+                    .rounded_md()
+                    .bg(rgb(BLUE))
+                    .text_sm()
+                    .text_color(rgb(TEXT))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(Self::update_app))
+                    .child(app_update_label)
+            } else {
+                secondary_button("update-app", app_update_label)
+                    .h(px(36.0))
+                    .on_click(cx.listener(Self::update_app))
+            }
+        } else {
+            div()
+                .id("update-app")
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(36.0))
+                .px_4()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(CARD))
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .cursor_not_allowed()
+                .opacity(0.6)
+                .child(app_update_label)
         };
         div()
             .flex()
@@ -127,6 +181,7 @@ impl DownloaderApp {
                             .child(tool_text),
                     )
                     .child(update_button)
+                    .child(app_update_button)
                     .child(
                         secondary_button("open-folder", "保存先を開く")
                             .h(px(36.0))
@@ -138,7 +193,11 @@ impl DownloaderApp {
     fn status_bar(&self) -> impl IntoElement {
         let color = if self.status_is_error {
             RED
-        } else if self.downloading || self.updating_yt_dlp {
+        } else if self.downloading
+            || self.updating_yt_dlp
+            || self.updating_app
+            || self.checking_app_update
+        {
             BLUE
         } else {
             GREEN

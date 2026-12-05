@@ -4,8 +4,9 @@ use gpui::{
 };
 use sagami_youtube_downloader::{
     config::{AppConfig, HistoryEntry, OutputFormat},
-    downloader::{self, DownloadEvent, ProgressInfo, RunningDownload, UpdateResult},
+    downloader::{self, DownloadEvent, ProgressInfo, RunningDownload},
     error::AppError,
+    update::{self, AppUpdateStatus, ReleaseInfo, UpdateResult},
 };
 use std::{
     path::{Path, PathBuf},
@@ -65,6 +66,10 @@ pub struct DownloaderApp {
     binaries_ready: bool,
     downloading: bool,
     updating_yt_dlp: bool,
+    startup_check_started: bool,
+    checking_app_update: bool,
+    updating_app: bool,
+    available_app_update: Option<ReleaseInfo>,
     progress_info: Option<ProgressInfo>,
     status: String,
     status_is_error: bool,
@@ -94,6 +99,10 @@ impl DownloaderApp {
             binaries_ready,
             downloading: false,
             updating_yt_dlp: false,
+            startup_check_started: false,
+            checking_app_update: false,
+            updating_app: false,
+            available_app_update: None,
             progress_info: None,
             status: if binaries_ready {
                 "準備完了".to_owned()
@@ -521,6 +530,9 @@ impl DownloaderApp {
         if self.updating_yt_dlp {
             return Err("yt-dlp を更新中です".to_owned());
         }
+        if self.updating_app {
+            return Err("アプリを更新中です".to_owned());
+        }
         Ok(trim)
     }
 
@@ -535,7 +547,7 @@ impl DownloaderApp {
     }
 
     fn begin_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.downloading || self.updating_yt_dlp {
+        if self.downloading || self.updating_yt_dlp || self.updating_app {
             return;
         }
         let trim = match self.validate() {
@@ -681,12 +693,12 @@ impl DownloaderApp {
     }
 
     fn update_yt_dlp(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.downloading || self.updating_yt_dlp {
+        if self.downloading || self.updating_yt_dlp || self.updating_app {
             return;
         }
 
         let (sender, receiver) = mpsc::channel();
-        if let Err(error) = downloader::start_update(sender) {
+        if let Err(error) = update::start_update(sender) {
             self.set_error(&error.to_string(), cx);
             return;
         }
@@ -749,6 +761,195 @@ impl DownloaderApp {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn ensure_startup_update_check(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.startup_check_started {
+            return;
+        }
+        self.startup_check_started = true;
+        self.start_app_update_check(true, window, cx);
+    }
+
+    fn update_app(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.downloading || self.updating_yt_dlp || self.checking_app_update || self.updating_app
+        {
+            return;
+        }
+
+        if let Some(release) = self.available_app_update.clone() {
+            self.begin_app_update(release, window, cx);
+        } else {
+            self.start_app_update_check(false, window, cx);
+        }
+    }
+
+    fn start_app_update_check(
+        &mut self,
+        silent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        update::check_for_update(sender);
+
+        self.checking_app_update = true;
+        if !silent {
+            self.error_detail = None;
+            self.status = "アプリの更新を確認中...".to_owned();
+            self.status_is_error = false;
+            cx.notify();
+        }
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let check_result = loop {
+                match receiver.try_recv() {
+                    Ok(result) => break Some(result),
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(TryRecvError::Disconnected) => break None,
+                }
+            };
+
+            let Some(check_result) = check_result else {
+                let _ = this.update(cx, |this, cx| {
+                    this.checking_app_update = false;
+                    if !silent {
+                        this.set_error("アプリの更新確認が予期せず終了しました", cx);
+                    }
+                });
+                return;
+            };
+
+            match check_result {
+                Ok(AppUpdateStatus::UpToDate { current_version }) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.checking_app_update = false;
+                        this.available_app_update = None;
+                        if !silent {
+                            this.status = format!("SagamiDLP は最新です (v{current_version})");
+                            this.status_is_error = false;
+                        }
+                        cx.notify();
+                    });
+                }
+                Ok(AppUpdateStatus::Available(release)) => {
+                    if silent {
+                        let _ = this.update(cx, |this, cx| {
+                            this.checking_app_update = false;
+                            this.available_app_update = Some(release.clone());
+                            if !this.downloading && !this.updating_yt_dlp && !this.status_is_error {
+                                this.status =
+                                    format!("新しいバージョン {} が利用可能です", release.tag);
+                            }
+                            cx.notify();
+                        });
+                    } else {
+                        let (dl_sender, dl_receiver) = mpsc::channel();
+                        if this
+                            .update(cx, |this, cx| {
+                                this.checking_app_update = false;
+                                this.available_app_update = Some(release.clone());
+                                this.updating_app = true;
+                                this.error_detail = None;
+                                this.status = format!("{} をダウンロード中...", release.tag);
+                                this.status_is_error = false;
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        update::download_and_prepare_installer(release, dl_sender);
+                        Self::wait_and_launch_installer(this, cx, dl_receiver).await;
+                    }
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.checking_app_update = false;
+                        if !silent {
+                            let message = error.to_string();
+                            this.status = message.lines().next().unwrap_or_default().to_owned();
+                            this.status_is_error = true;
+                            this.error_detail = Some(message);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        });
+        task.detach();
+    }
+
+    fn begin_app_update(
+        &mut self,
+        release: ReleaseInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (dl_sender, dl_receiver) = mpsc::channel();
+        self.updating_app = true;
+        self.error_detail = None;
+        self.status = format!("{} をダウンロード中...", release.tag);
+        self.status_is_error = false;
+        cx.notify();
+
+        update::download_and_prepare_installer(release, dl_sender);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            Self::wait_and_launch_installer(this, cx, dl_receiver).await;
+        });
+        task.detach();
+    }
+
+    async fn wait_and_launch_installer(
+        this: gpui::WeakEntity<Self>,
+        cx: &mut gpui::AsyncWindowContext,
+        receiver: mpsc::Receiver<Result<PathBuf, AppError>>,
+    ) {
+        let result = loop {
+            match receiver.try_recv() {
+                Ok(result) => break Some(result),
+                Err(TryRecvError::Empty) => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                }
+                Err(TryRecvError::Disconnected) => break None,
+            }
+        };
+
+        let _ = this.update(cx, |this, cx| {
+            this.updating_app = false;
+            match result {
+                Some(Ok(msi_path)) => match update::launch_installer(&msi_path) {
+                    Ok(()) => cx.quit(),
+                    Err(error) => {
+                        let message = error.to_string();
+                        this.status = message.lines().next().unwrap_or_default().to_owned();
+                        this.status_is_error = true;
+                        this.error_detail = Some(message);
+                        cx.notify();
+                    }
+                },
+                Some(Err(error)) => {
+                    let message = error.to_string();
+                    this.status = message.lines().next().unwrap_or_default().to_owned();
+                    this.status_is_error = true;
+                    this.error_detail = Some(message);
+                    cx.notify();
+                }
+                None => {
+                    this.set_error("アップデータのダウンロードが予期せず終了しました", cx);
+                }
+            }
+        });
     }
 
     fn set_error(&mut self, message: &str, cx: &mut Context<Self>) {
