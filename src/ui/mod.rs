@@ -5,7 +5,8 @@ use gpui::{
 use sagami_youtube_downloader::{
     config::{AppConfig, FilenameTemplate, HistoryEntry, OutputFormat},
     downloader::{
-        self, DownloadEvent, DownloadRequest, PlaylistSelection, ProgressInfo, RunningDownload,
+        self, DownloadEvent, DownloadRequest, PlaylistProgress, PlaylistSelection, ProgressInfo,
+        RunningDownload,
     },
     error::AppError,
     playlist::{self, PlaylistEntry, PlaylistInfo},
@@ -285,6 +286,7 @@ pub struct DownloaderApp {
     playlist_search: String,
     playlist_dialog: Option<PlaylistDialogState>,
     progress_info: Option<ProgressInfo>,
+    playlist_progress: Option<PlaylistProgress>,
     status: String,
     status_is_error: bool,
     error_detail: Option<String>,
@@ -328,6 +330,7 @@ impl DownloaderApp {
             playlist_search: String::new(),
             playlist_dialog: None,
             progress_info: None,
+            playlist_progress: None,
             status: if binaries_ready {
                 "準備完了".to_owned()
             } else {
@@ -956,7 +959,15 @@ impl DownloaderApp {
             .as_ref()
             .map(|(start, end)| (start.as_str(), end.as_str()));
         let folder = PathBuf::from(self.folder.trim());
-        self.start_download_process(&url, folder, PlaylistSelection::None, trim_refs, window, cx);
+        self.start_download_process(
+            &url,
+            folder,
+            PlaylistSelection::None,
+            None,
+            trim_refs,
+            window,
+            cx,
+        );
     }
 
     fn begin_playlist_fetch(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1027,6 +1038,7 @@ impl DownloaderApp {
         url: &str,
         folder: PathBuf,
         playlist: PlaylistSelection<'_>,
+        playlist_total: Option<usize>,
         trim_refs: Option<(&str, &str)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1057,9 +1069,15 @@ impl DownloaderApp {
         self.active_download_is_collection = is_collection;
         self.download_started_at = Some(Instant::now());
         self.progress_info = None;
+        self.playlist_progress = playlist_total
+            .filter(|&total| total > 0)
+            .map(|total| PlaylistProgress { current: 0, total });
         self.last_output = None;
         self.error_detail = None;
-        self.status = "ダウンロード中".to_owned();
+        self.status = match self.playlist_progress {
+            Some(progress) => format!("ダウンロード中（{}）", format_playlist_progress(progress)),
+            None => "ダウンロード中".to_owned(),
+        };
         self.status_is_error = false;
         self.active_input = None;
         cx.notify();
@@ -1079,6 +1097,7 @@ impl DownloaderApp {
                             this.downloading = false;
                             this.running_download = None;
                             this.download_started_at = None;
+                            this.playlist_progress = None;
                             this.set_error("ダウンロード処理が予期せず終了しました", cx);
                         });
                         if let Err(error) = update {
@@ -1103,10 +1122,15 @@ impl DownloaderApp {
     fn handle_event(&mut self, event: DownloadEvent, cx: &mut Context<Self>) {
         match event {
             DownloadEvent::Progress(info) => self.progress_info = Some(info),
+            DownloadEvent::PlaylistProgress(progress) => {
+                self.playlist_progress = Some(progress);
+                self.status = format!("ダウンロード中（{}）", format_playlist_progress(progress));
+            }
             DownloadEvent::Finished(result) => {
                 self.downloading = false;
                 self.running_download = None;
                 self.progress_info = None;
+                self.playlist_progress = None;
                 let elapsed = self
                     .download_started_at
                     .take()
@@ -1543,6 +1567,7 @@ impl DownloaderApp {
             &dialog.info.normalized_url,
             folder,
             PlaylistSelection::All,
+            Some(dialog.info.entries.len()),
             trim_refs,
             window,
             cx,
@@ -1571,6 +1596,7 @@ impl DownloaderApp {
         }
         indices.sort_unstable();
         indices.dedup();
+        let selected_count = indices.len();
         let items = indices
             .into_iter()
             .map(|index| index.to_string())
@@ -1592,6 +1618,7 @@ impl DownloaderApp {
             &dialog.info.normalized_url,
             folder,
             PlaylistSelection::Items(&items),
+            Some(selected_count),
             trim_refs,
             window,
             cx,
@@ -1623,6 +1650,28 @@ impl DownloaderApp {
 
 fn fps_value(value: &str) -> &str {
     value.strip_suffix(" fps").unwrap_or(value)
+}
+
+pub(super) fn playlist_remaining_count(progress: PlaylistProgress) -> usize {
+    if progress.current == 0 {
+        progress.total
+    } else {
+        progress
+            .total
+            .saturating_sub(progress.current.saturating_sub(1))
+    }
+}
+
+pub(super) fn format_playlist_progress(progress: PlaylistProgress) -> String {
+    let remaining = playlist_remaining_count(progress);
+    if progress.current == 0 {
+        format!("全 {} 件・残り {} 件", progress.total, remaining)
+    } else {
+        format!(
+            "{} / {} 件目・残り {} 件",
+            progress.current, progress.total, remaining
+        )
+    }
 }
 
 pub(super) fn format_elapsed(duration: Duration) -> String {
@@ -1679,7 +1728,10 @@ fn open_in_file_manager(path: &Path, select: bool) -> std::io::Result<std::proce
 
 #[cfg(test)]
 mod tests {
-    use super::{InputHistory, InputSnapshot, MAX_INPUT_HISTORY, format_elapsed};
+    use super::{
+        InputHistory, InputSnapshot, MAX_INPUT_HISTORY, PlaylistProgress, format_elapsed,
+        format_playlist_progress,
+    };
     use std::time::Duration;
 
     #[test]
@@ -1755,5 +1807,30 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_secs(60)), "1分0秒");
         assert_eq!(format_elapsed(Duration::from_secs(204)), "3分24秒");
         assert_eq!(format_elapsed(Duration::from_secs(3725)), "1時間2分5秒");
+    }
+
+    #[test]
+    fn formats_playlist_progress_and_remaining_count() {
+        assert_eq!(
+            format_playlist_progress(PlaylistProgress {
+                current: 0,
+                total: 19,
+            }),
+            "全 19 件・残り 19 件"
+        );
+        assert_eq!(
+            format_playlist_progress(PlaylistProgress {
+                current: 1,
+                total: 19,
+            }),
+            "1 / 19 件目・残り 19 件"
+        );
+        assert_eq!(
+            format_playlist_progress(PlaylistProgress {
+                current: 19,
+                total: 19,
+            }),
+            "19 / 19 件目・残り 1 件"
+        );
     }
 }

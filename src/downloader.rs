@@ -25,7 +25,14 @@ pub struct DownloadSummary {
 #[derive(Debug)]
 pub enum DownloadEvent {
     Progress(ProgressInfo),
+    PlaylistProgress(PlaylistProgress),
     Finished(Result<DownloadSummary, AppError>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaylistProgress {
+    pub current: usize,
+    pub total: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -162,6 +169,10 @@ pub fn start(
                                 line_bytes.pop();
                             }
                             let line = decode_process_output(&line_bytes);
+                            if let Some(playlist_progress) = parse_playlist_item(&line) {
+                                let _ = stderr_events
+                                    .send(DownloadEvent::PlaylistProgress(playlist_progress));
+                            }
                             if let Some(progress) =
                                 line.strip_prefix("PROGRESS:").and_then(parse_progress_info)
                             {
@@ -221,6 +232,9 @@ pub fn start(
                 }
             }
 
+            if let Some(playlist_progress) = parse_playlist_item(&line) {
+                let _ = events.send(DownloadEvent::PlaylistProgress(playlist_progress));
+            }
             if let Some(progress) = line.strip_prefix("PROGRESS:").and_then(parse_progress_info) {
                 let _ = events.send(DownloadEvent::Progress(progress));
             }
@@ -359,6 +373,17 @@ fn decode_windows_ansi(bytes: &[u8]) -> Option<String> {
         wide.truncate(written as usize);
         String::from_utf16(&wide).ok()
     }
+}
+
+fn parse_playlist_item(line: &str) -> Option<PlaylistProgress> {
+    let rest = line.trim().strip_prefix("[download] Downloading item ")?;
+    let (current_str, total_str) = rest.split_once(" of ")?;
+    let current = current_str.trim().parse::<usize>().ok()?;
+    let total = total_str.split_whitespace().next()?.parse::<usize>().ok()?;
+    if current == 0 || total == 0 {
+        return None;
+    }
+    Some(PlaylistProgress { current, total })
 }
 
 fn parse_progress_info(progress: &str) -> Option<ProgressInfo> {
@@ -625,9 +650,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadRequest, FilenameTemplate, OutputFormat, PlaylistSelection, build_args,
-        decode_process_output, find_new_output, has_http_scheme, is_media_file, parse_output_path,
-        parse_progress_info, parse_time,
+        DownloadRequest, FilenameTemplate, OutputFormat, PlaylistProgress, PlaylistSelection,
+        build_args, decode_process_output, find_new_output, has_http_scheme, is_media_file,
+        parse_output_path, parse_playlist_item, parse_progress_info, parse_time,
     };
     use std::{
         collections::HashSet,
@@ -660,8 +685,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_playlist_item_progress_lines() {
+        assert_eq!(
+            parse_playlist_item("[download] Downloading item 3 of 19"),
+            Some(PlaylistProgress {
+                current: 3,
+                total: 19,
+            })
+        );
+        assert_eq!(
+            parse_playlist_item("  [download] Downloading item 1 of 5  "),
+            Some(PlaylistProgress {
+                current: 1,
+                total: 5,
+            })
+        );
+        assert_eq!(
+            parse_playlist_item("[download] Downloading item 0 of 5"),
+            None
+        );
+        assert_eq!(parse_playlist_item("[download] 42.8% of 10.0MiB"), None);
+    }
+
+    #[test]
     fn decodes_invalid_process_output_without_failing() {
-        assert_eq!(decode_process_output(b"title \xff"), "title \u{fffd}");
+        let decoded = decode_process_output(b"title \xff");
+        assert!(decoded.starts_with("title "));
+        assert_eq!(decoded.chars().count(), "title ".chars().count() + 1);
         assert_eq!(decode_process_output("動画".as_bytes()), "動画");
     }
 

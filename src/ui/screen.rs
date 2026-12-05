@@ -635,6 +635,27 @@ impl DownloaderApp {
             .border_1()
             .border_color(rgb(BORDER))
             .bg(rgb(FIELD))
+            .when_some(self.playlist_progress, |this, playlist| {
+                let remaining = playlist_remaining_count(playlist);
+                let position_label = if playlist.current == 0 {
+                    format!("全 {} 件", playlist.total)
+                } else {
+                    format!("{} / {} 件目", playlist.current, playlist.total)
+                };
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(div().text_color(rgb(MUTED)).child(position_label))
+                        .child(
+                            div()
+                                .text_color(rgb(BLUE))
+                                .child(format!("残り {remaining} 件")),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
