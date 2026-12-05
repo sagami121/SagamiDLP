@@ -709,9 +709,10 @@ mod tests {
                 .any(|pair| pair == ["--merge-output-format", "mp4"])
         );
         assert!(args.iter().any(|arg| arg == "--progress"));
-        assert!(args.windows(2).any(|pair| {
-            pair == ["-o", FilenameTemplate::DateTitle.yt_dlp_template()]
-        }));
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair == ["-o", FilenameTemplate::DateTitle.yt_dlp_template()] })
+        );
         assert_eq!(
             args.last().map(String::as_str),
             Some("https://youtu.be/example")

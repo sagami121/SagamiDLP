@@ -388,7 +388,12 @@ impl DownloaderApp {
         self.input_histories.get_mut(field).record(&text, cursor);
     }
 
-    fn apply_snapshot(&mut self, field: InputField, snapshot: InputSnapshot, cx: &mut Context<Self>) {
+    fn apply_snapshot(
+        &mut self,
+        field: InputField,
+        snapshot: InputSnapshot,
+        cx: &mut Context<Self>,
+    ) {
         let cursor = snapshot.cursor.min(snapshot.text.len());
         *self.field_value_mut(field) = snapshot.text;
         self.cursor = cursor;
@@ -686,9 +691,9 @@ impl DownloaderApp {
             .cursor_text()
             .when(enabled, |this| {
                 this.track_focus(self.input_focus_handles.get(field))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus_input(field, window, cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.focus_input(field, window, cx)),
+                    )
                     .on_key_down(cx.listener(move |this, event, window, cx| {
                         this.handle_key(field, event, window, cx)
                     }))

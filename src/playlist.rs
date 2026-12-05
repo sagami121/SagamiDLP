@@ -219,8 +219,7 @@ pub fn sanitize_folder_name(name: &str) -> Option<String> {
         .trim()
         .chars()
         .map(|ch| {
-            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                || ch.is_control()
+            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control()
             {
                 '_'
             } else {
@@ -342,7 +341,10 @@ ENTRY:2\tNA\tNA\tMy Playlist\tChannelA\tUploaderA\tSecond\tVideo\n";
             sanitize_folder_name("  My: Playlist / Test?  "),
             Some("My_ Playlist _ Test_".to_owned())
         );
-        assert_eq!(sanitize_folder_name("Channel Name... "), Some("Channel Name".to_owned()));
+        assert_eq!(
+            sanitize_folder_name("Channel Name... "),
+            Some("Channel Name".to_owned())
+        );
         assert_eq!(sanitize_folder_name("CON"), Some("_CON".to_owned()));
         assert_eq!(sanitize_folder_name("   ...  "), None);
         assert_eq!(sanitize_folder_name(""), None);

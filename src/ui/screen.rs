@@ -1141,7 +1141,11 @@ impl DownloaderApp {
                                     .size(px(18.0))
                                     .rounded_sm()
                                     .border_1()
-                                    .border_color(rgb(if create_folder_checked { BLUE } else { BORDER }))
+                                    .border_color(rgb(if create_folder_checked {
+                                        BLUE
+                                    } else {
+                                        BORDER
+                                    }))
                                     .bg(rgb(if create_folder_checked { BLUE } else { CARD }))
                                     .text_xs()
                                     .text_color(rgb(TEXT))
