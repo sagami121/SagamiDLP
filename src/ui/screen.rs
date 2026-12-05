@@ -1,4 +1,4 @@
-﻿use super::components::{
+use super::components::{
     captioned, hint, secondary_button, section_label, status_dot, toggle_switch,
 };
 use super::*;
@@ -10,6 +10,7 @@ impl Render for DownloaderApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_startup_update_check(window, cx);
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -31,6 +32,9 @@ impl Render for DownloaderApp {
                     .child(self.history_panel(cx)),
             )
             .child(self.status_bar())
+            .when(self.playlist_dialog.is_some(), |this| {
+                this.child(self.playlist_selection_modal(cx))
+            })
     }
 }
 
@@ -194,6 +198,7 @@ impl DownloaderApp {
         let color = if self.status_is_error {
             RED
         } else if self.downloading
+            || self.fetching_playlist
             || self.updating_yt_dlp
             || self.updating_app
             || self.checking_app_update
@@ -242,6 +247,8 @@ impl DownloaderApp {
 
         let (label, bg, text, clickable) = if self.downloading {
             ("ダウンロードを停止", STOP, TEXT, true)
+        } else if self.fetching_playlist {
+            ("動画一覧を取得中...", DISABLED, 0x6B7280, false)
         } else if can_start {
             ("ダウンロードを開始", BLUE, TEXT, true)
         } else {
@@ -762,6 +769,296 @@ impl DownloaderApp {
                             .child(folder),
                     )
             }))
+    }
+
+    fn playlist_selection_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(dialog) = &self.playlist_dialog else {
+            return div().into_any_element();
+        };
+        let total = dialog.info.entries.len();
+        let selected_count = dialog.selected.len();
+        let visible = dialog.visible_entries(&self.playlist_search);
+        let visible_count = visible.len();
+
+        let source_kind = if dialog.info.is_channel {
+            "チャンネル"
+        } else {
+            "プレイリスト"
+        };
+        let detected_message = if dialog.info.source_name.is_empty() {
+            format!("{source_kind}を検出しました（{total} 件）。")
+        } else {
+            format!(
+                "{source_kind}「{}」を検出しました（{total} 件）。",
+                dialog.info.source_name
+            )
+        };
+
+        let sort_buttons = PlaylistSortMode::ALL.into_iter().map(|(mode, label)| {
+            let active = dialog.sort_mode == mode;
+            div()
+                .id(SharedString::from(format!("playlist-sort-{label}")))
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(32.0))
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(if active { BLUE } else { BORDER }))
+                .bg(rgb(if active { BLUE } else { FIELD }))
+                .text_xs()
+                .text_color(rgb(if active { TEXT } else { MUTED }))
+                .cursor_pointer()
+                .when(!active, |this| this.hover(|style| style.bg(rgb(HOVER))))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_playlist_sort(mode, cx);
+                }))
+                .child(label)
+        });
+
+        let selected_button = if selected_count > 0 {
+            div()
+                .id("playlist-download-selected")
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(38.0))
+                .px_4()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BLUE))
+                .bg(rgb(CARD))
+                .text_sm()
+                .text_color(rgb(TEXT))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(HOVER)))
+                .on_click(cx.listener(Self::download_selected_playlist))
+                .child(format!("選択のみダウンロード ({selected_count})"))
+        } else {
+            div()
+                .id("playlist-download-selected")
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(38.0))
+                .px_4()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(DISABLED))
+                .text_sm()
+                .text_color(rgb(0x6B7280))
+                .cursor_not_allowed()
+                .child("選択のみダウンロード")
+        };
+
+        div()
+            .id("playlist-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x000000B8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .id("playlist-modal-card")
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .w(px(680.0))
+                    .max_h(px(660.0))
+                    .p_6()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(CARD))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_base().child("動画選択"))
+                            .child(
+                                secondary_button("playlist-close", "閉じる")
+                                    .h(px(32.0))
+                                    .on_click(cx.listener(Self::close_playlist_dialog)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(FIELD))
+                            .child(div().text_sm().child(detected_message))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("ダウンロードする動画を選択してください。"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("並び順"))
+                            .children(sort_buttons),
+                    )
+                    .child(div().flex().w_full().child(self.input_field(
+                        InputField::PlaylistSearch,
+                        "タイトルで検索...",
+                        true,
+                        false,
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                "表示: {visible_count} 件 / 選択中: {selected_count} / {total} 件"
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        secondary_button("playlist-select-all", "全部選択")
+                                            .h(px(30.0))
+                                            .on_click(
+                                                cx.listener(Self::select_all_playlist_entries),
+                                            ),
+                                    )
+                                    .child(
+                                        secondary_button("playlist-clear-all", "全解除")
+                                            .h(px(30.0))
+                                            .on_click(
+                                                cx.listener(Self::clear_all_playlist_entries),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("playlist-entry-list")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .h(px(280.0))
+                            .overflow_y_scroll()
+                            .p_2()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(FIELD))
+                            .when(visible.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .p_4()
+                                        .text_sm()
+                                        .text_color(rgb(MUTED))
+                                        .child("一致する動画がありません"),
+                                )
+                            })
+                            .children(visible.into_iter().map(|entry| {
+                                let index = entry.index;
+                                let checked = dialog.selected.contains(&index);
+                                div()
+                                    .id(SharedString::from(format!("playlist-item-{index}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(if checked { 0x1D283A } else { FIELD }))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.toggle_playlist_entry(index, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(18.0))
+                                            .rounded_sm()
+                                            .border_1()
+                                            .border_color(rgb(if checked { BLUE } else { BORDER }))
+                                            .bg(rgb(if checked { BLUE } else { CARD }))
+                                            .text_xs()
+                                            .text_color(rgb(TEXT))
+                                            .child(if checked { "✓" } else { "" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(42.0))
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(format!("#{index}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_sm()
+                                            .child(entry.title.clone()),
+                                    )
+                                    .when(!entry.upload_date.is_empty(), |this| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .child(entry.upload_date.clone()),
+                                        )
+                                    })
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                secondary_button("playlist-cancel", "キャンセル")
+                                    .h(px(38.0))
+                                    .on_click(cx.listener(Self::close_playlist_dialog)),
+                            )
+                            .child(selected_button)
+                            .child(
+                                div()
+                                    .id("playlist-download-all")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(38.0))
+                                    .px_4()
+                                    .rounded_md()
+                                    .bg(rgb(BLUE))
+                                    .text_sm()
+                                    .text_color(rgb(TEXT))
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(0.9))
+                                    .on_click(cx.listener(Self::download_all_playlist))
+                                    .child("全部ダウンロード"),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 

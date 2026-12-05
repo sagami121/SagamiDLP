@@ -66,40 +66,44 @@ pub fn binaries_ready() -> bool {
     find_binary("yt-dlp").is_some() && find_binary("ffmpeg").is_some()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaylistSelection<'a> {
+    None,
+    All,
+    Items(&'a str),
+}
+
+pub struct DownloadRequest<'a> {
+    pub url: &'a str,
+    pub folder: &'a Path,
+    pub quality: &'a str,
+    pub fps: &'a str,
+    pub output_format: OutputFormat,
+    pub trim: Option<(&'a str, &'a str)>,
+    pub playlist: PlaylistSelection<'a>,
+}
+
 pub fn start(
-    url: &str,
-    folder: &Path,
-    quality: &str,
-    fps: &str,
-    output_format: OutputFormat,
-    trim: Option<(&str, &str)>,
+    request: DownloadRequest<'_>,
     events: Sender<DownloadEvent>,
 ) -> Result<RunningDownload, AppError> {
     let yt_dlp = find_binary("yt-dlp").ok_or(AppError::MissingBinary("yt-dlp.exe"))?;
     let ffmpeg = find_binary("ffmpeg").ok_or(AppError::MissingBinary("ffmpeg.exe"))?;
 
-    fs::create_dir_all(folder).map_err(|source| AppError::CreateDirectory {
-        path: folder.to_path_buf(),
+    fs::create_dir_all(request.folder).map_err(|source| AppError::CreateDirectory {
+        path: request.folder.to_path_buf(),
         source,
     })?;
-    if !folder.is_dir() {
-        return Err(AppError::NotDirectory(folder.to_path_buf()));
+    if !request.folder.is_dir() {
+        return Err(AppError::NotDirectory(request.folder.to_path_buf()));
     }
-    let existing_files = snapshot_files(folder)?;
+    let existing_files = snapshot_files(request.folder)?;
 
-    let args = build_args(
-        Some(ffmpeg.as_path()),
-        url,
-        folder,
-        quality,
-        fps,
-        output_format,
-        trim,
-    );
+    let args = build_args(Some(ffmpeg.as_path()), &request);
     tracing::info!(
-        quality,
-        fps,
-        format = output_format.as_str(),
+        quality = request.quality,
+        fps = request.fps,
+        format = request.output_format.as_str(),
         "Starting download"
     );
     let mut command = Command::new(&yt_dlp);
@@ -123,7 +127,7 @@ pub fn start(
     let cancel_requested = Arc::new(AtomicBool::new(false));
     let worker_child = child.clone();
     let worker_cancel = cancel_requested.clone();
-    let download_folder = folder.to_path_buf();
+    let download_folder = request.folder.to_path_buf();
 
     thread::spawn(move || {
         let mut output_path: Option<(u8, PathBuf)> = None;
@@ -252,7 +256,52 @@ pub fn start(
 }
 
 pub(crate) fn decode_process_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    #[cfg(windows)]
+    if let Some(decoded) = decode_windows_ansi(bytes) {
+        return decoded;
+    }
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn decode_windows_ansi(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+
+    let len = i32::try_from(bytes.len()).ok()?;
+    if len == 0 {
+        return Some(String::new());
+    }
+    // SAFETY: `bytes` is valid for `len` bytes and `wide_len` is checked before allocating.
+    unsafe {
+        let wide_len = MultiByteToWideChar(
+            CP_ACP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        );
+        if wide_len <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; wide_len as usize];
+        let written = MultiByteToWideChar(
+            CP_ACP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            wide_len,
+        );
+        if written <= 0 {
+            return None;
+        }
+        wide.truncate(written as usize);
+        String::from_utf16(&wide).ok()
+    }
 }
 
 fn parse_progress_info(progress: &str) -> Option<ProgressInfo> {
@@ -383,22 +432,16 @@ pub fn has_http_scheme(url: &str) -> bool {
     scheme.starts_with("https://") || scheme.starts_with("http://")
 }
 
-fn build_args(
-    ffmpeg: Option<&Path>,
-    url: &str,
-    folder: &Path,
-    quality: &str,
-    fps: &str,
-    output_format: OutputFormat,
-    trim: Option<(&str, &str)>,
-) -> Vec<String> {
+fn build_args(ffmpeg: Option<&Path>, request: &DownloadRequest<'_>) -> Vec<String> {
     let mut args = vec![
         "-P".to_owned(),
-        folder.to_string_lossy().into_owned(),
+        request.folder.to_string_lossy().into_owned(),
         "-o".to_owned(),
         "%(title)s.%(ext)s".to_owned(),
         "--newline".to_owned(),
         "--no-colors".to_owned(),
+        "--encoding".to_owned(),
+        "utf-8".to_owned(),
         "--no-overwrites".to_owned(),
         "--print".to_owned(),
         "after_move:FILEPATH:%(filepath)s".to_owned(),
@@ -418,28 +461,29 @@ fn build_args(
         ]);
     }
 
-    if output_format.is_audio() {
+    if request.output_format.is_audio() {
         args.extend([
             "-f".to_owned(),
             "ba/b".to_owned(),
             "-x".to_owned(),
             "--audio-format".to_owned(),
-            output_format.as_str().to_owned(),
+            request.output_format.as_str().to_owned(),
         ]);
-        if matches!(output_format, OutputFormat::Mp3) {
+        if matches!(request.output_format, OutputFormat::Mp3) {
             args.extend(["--audio-quality".to_owned(), "320K".to_owned()]);
         }
     } else {
         let mut video_selector = "bv*".to_owned();
-        if quality != "Best"
-            && let Some(height) = quality
+        if request.quality != "Best"
+            && let Some(height) = request
+                .quality
                 .strip_suffix('p')
                 .filter(|height| height.parse::<u32>().is_ok())
         {
             video_selector.push_str(&format!("[height<={height}]"));
         }
-        if fps != "Any" && fps.parse::<u32>().is_ok() {
-            video_selector.push_str(&format!("[fps<={fps}]"));
+        if request.fps != "Any" && request.fps.parse::<u32>().is_ok() {
+            video_selector.push_str(&format!("[fps<={}]", request.fps));
         }
         args.extend([
             "-f".to_owned(),
@@ -447,11 +491,11 @@ fn build_args(
             "--format-sort".to_owned(),
             "res,fps,vcodec:avc".to_owned(),
             "--merge-output-format".to_owned(),
-            output_format.as_str().to_owned(),
+            request.output_format.as_str().to_owned(),
         ]);
     }
 
-    if let Some((start, end)) = trim {
+    if let Some((start, end)) = request.trim {
         args.extend([
             "--download-sections".to_owned(),
             format!("*{start}-{end}"),
@@ -459,7 +503,19 @@ fn build_args(
         ]);
     }
 
-    args.push(url.to_owned());
+    match request.playlist {
+        PlaylistSelection::None => {}
+        PlaylistSelection::All => args.push("--yes-playlist".to_owned()),
+        PlaylistSelection::Items(items) => {
+            args.extend([
+                "--yes-playlist".to_owned(),
+                "--playlist-items".to_owned(),
+                items.to_owned(),
+            ]);
+        }
+    }
+
+    args.push(request.url.to_owned());
     args
 }
 
@@ -511,8 +567,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(test)]
 mod tests {
     use super::{
-        OutputFormat, build_args, decode_process_output, find_new_output, has_http_scheme,
-        is_media_file, parse_output_path, parse_progress_info, parse_time,
+        DownloadRequest, OutputFormat, PlaylistSelection, build_args, decode_process_output,
+        find_new_output, has_http_scheme, is_media_file, parse_output_path, parse_progress_info,
+        parse_time,
     };
     use std::{
         collections::HashSet,
@@ -565,12 +622,15 @@ mod tests {
     fn builds_video_quality_and_trim_arguments() {
         let args = build_args(
             Some(Path::new("C:\\tools\\ffmpeg.exe")),
-            "https://youtu.be/example",
-            Path::new("C:\\Videos"),
-            "1080p",
-            "60",
-            OutputFormat::Mp4,
-            Some(("0:10", "0:30")),
+            &DownloadRequest {
+                url: "https://youtu.be/example",
+                folder: Path::new("C:\\Videos"),
+                quality: "1080p",
+                fps: "60",
+                output_format: OutputFormat::Mp4,
+                trim: Some(("0:10", "0:30")),
+                playlist: PlaylistSelection::None,
+            },
         );
 
         assert!(
@@ -600,12 +660,15 @@ mod tests {
         for (format, label) in [(OutputFormat::Mp3, "mp3"), (OutputFormat::M4a, "m4a")] {
             let args = build_args(
                 Some(Path::new("C:\\tools\\ffmpeg.exe")),
-                "https://youtu.be/example",
-                Path::new("C:\\Videos"),
-                "1080p",
-                "60",
-                format,
-                None,
+                &DownloadRequest {
+                    url: "https://youtu.be/example",
+                    folder: Path::new("C:\\Videos"),
+                    quality: "1080p",
+                    fps: "60",
+                    output_format: format,
+                    trim: None,
+                    playlist: PlaylistSelection::None,
+                },
             );
 
             assert!(args.iter().any(|arg| arg == "-x"));

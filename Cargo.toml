@@ -1,6 +1,6 @@
 [package]
 name = "sagami-youtube-downloader"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -13,7 +13,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 embed-resource = "3.0"

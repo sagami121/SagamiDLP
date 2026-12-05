@@ -4,11 +4,15 @@ use gpui::{
 };
 use sagami_youtube_downloader::{
     config::{AppConfig, HistoryEntry, OutputFormat},
-    downloader::{self, DownloadEvent, ProgressInfo, RunningDownload},
+    downloader::{
+        self, DownloadEvent, DownloadRequest, PlaylistSelection, ProgressInfo, RunningDownload,
+    },
     error::AppError,
+    playlist::{self, PlaylistEntry, PlaylistInfo},
     update::{self, AppUpdateStatus, ReleaseInfo, UpdateResult},
 };
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{self, TryRecvError},
@@ -46,6 +50,86 @@ enum InputField {
     TrimStart,
     TrimEnd,
     Folder,
+    PlaylistSearch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlaylistSortMode {
+    Default,
+    Latest,
+    Popular,
+    Oldest,
+}
+
+impl PlaylistSortMode {
+    pub(super) const ALL: [(Self, &'static str); 4] = [
+        (Self::Default, "元の順"),
+        (Self::Latest, "最新順"),
+        (Self::Popular, "人気順"),
+        (Self::Oldest, "古い順"),
+    ];
+}
+
+pub(super) struct PlaylistDialogState {
+    pub(super) info: PlaylistInfo,
+    pub(super) selected: HashSet<usize>,
+    pub(super) sort_mode: PlaylistSortMode,
+}
+
+impl PlaylistDialogState {
+    fn new(info: PlaylistInfo) -> Self {
+        Self {
+            info,
+            selected: HashSet::new(),
+            sort_mode: PlaylistSortMode::Default,
+        }
+    }
+
+    pub(super) fn visible_entries(&self, query: &str) -> Vec<&PlaylistEntry> {
+        let query = query.trim().to_ascii_lowercase();
+        let mut items: Vec<&PlaylistEntry> = self
+            .info
+            .entries
+            .iter()
+            .filter(|entry| query.is_empty() || entry.title.to_ascii_lowercase().contains(&query))
+            .collect();
+
+        match self.sort_mode {
+            PlaylistSortMode::Default => {}
+            PlaylistSortMode::Latest => {
+                let has_date = items.iter().any(|entry| !entry.upload_date.is_empty());
+                if has_date {
+                    items.sort_by(|a, b| {
+                        b.upload_date
+                            .cmp(&a.upload_date)
+                            .then_with(|| a.index.cmp(&b.index))
+                    });
+                } else if !self.info.is_channel {
+                    items.reverse();
+                }
+            }
+            PlaylistSortMode::Popular => {
+                items.sort_by(|a, b| {
+                    b.view_count
+                        .cmp(&a.view_count)
+                        .then_with(|| a.index.cmp(&b.index))
+                });
+            }
+            PlaylistSortMode::Oldest => {
+                let has_date = items.iter().any(|entry| !entry.upload_date.is_empty());
+                if has_date {
+                    items.sort_by(|a, b| {
+                        a.upload_date
+                            .cmp(&b.upload_date)
+                            .then_with(|| a.index.cmp(&b.index))
+                    });
+                } else if self.info.is_channel {
+                    items.reverse();
+                }
+            }
+        }
+        items
+    }
 }
 
 pub struct DownloaderApp {
@@ -65,11 +149,14 @@ pub struct DownloaderApp {
     selecting_all: bool,
     binaries_ready: bool,
     downloading: bool,
+    fetching_playlist: bool,
     updating_yt_dlp: bool,
     startup_check_started: bool,
     checking_app_update: bool,
     updating_app: bool,
     available_app_update: Option<ReleaseInfo>,
+    playlist_search: String,
+    playlist_dialog: Option<PlaylistDialogState>,
     progress_info: Option<ProgressInfo>,
     status: String,
     status_is_error: bool,
@@ -98,11 +185,14 @@ impl DownloaderApp {
             selecting_all: false,
             binaries_ready,
             downloading: false,
+            fetching_playlist: false,
             updating_yt_dlp: false,
             startup_check_started: false,
             checking_app_update: false,
             updating_app: false,
             available_app_update: None,
+            playlist_search: String::new(),
+            playlist_dialog: None,
             progress_info: None,
             status: if binaries_ready {
                 "準備完了".to_owned()
@@ -124,6 +214,7 @@ impl DownloaderApp {
             InputField::TrimStart => &self.trim_start,
             InputField::TrimEnd => &self.trim_end,
             InputField::Folder => &self.folder,
+            InputField::PlaylistSearch => &self.playlist_search,
         }
     }
 
@@ -133,6 +224,7 @@ impl DownloaderApp {
             InputField::TrimStart => &mut self.trim_start,
             InputField::TrimEnd => &mut self.trim_end,
             InputField::Folder => &mut self.folder,
+            InputField::PlaylistSearch => &mut self.playlist_search,
         }
     }
 
@@ -167,7 +259,10 @@ impl DownloaderApp {
         }
         value.insert_str(cursor, text);
         self.cursor = cursor + text.len();
-        if field != InputField::Url {
+        if matches!(
+            field,
+            InputField::TrimStart | InputField::TrimEnd | InputField::Folder
+        ) {
             self.persist_settings();
         }
         cx.notify();
@@ -194,7 +289,11 @@ impl DownloaderApp {
         }
 
         match key.to_ascii_lowercase().as_str() {
-            "enter" => self.begin_download(window, cx),
+            "enter" => {
+                if field != InputField::PlaylistSearch {
+                    self.begin_download(window, cx);
+                }
+            }
             "escape" => {
                 self.active_input = None;
                 self.selecting_all = false;
@@ -222,7 +321,10 @@ impl DownloaderApp {
                     cursor = start;
                 }
                 self.cursor = cursor;
-                if field != InputField::Url {
+                if matches!(
+                    field,
+                    InputField::TrimStart | InputField::TrimEnd | InputField::Folder
+                ) {
                     self.persist_settings();
                 }
                 cx.notify();
@@ -239,7 +341,10 @@ impl DownloaderApp {
                     let end = cursor + value[cursor..].chars().next().map_or(0, char::len_utf8);
                     value.replace_range(cursor..end, "");
                 }
-                if field != InputField::Url {
+                if matches!(
+                    field,
+                    InputField::TrimStart | InputField::TrimEnd | InputField::Folder
+                ) {
                     self.persist_settings();
                 }
                 cx.notify();
@@ -329,6 +434,7 @@ impl DownloaderApp {
                 InputField::TrimStart => "trim-start-input",
                 InputField::TrimEnd => "trim-end-input",
                 InputField::Folder => "folder-input",
+                InputField::PlaylistSearch => "playlist-search-input",
             })
             .flex()
             .flex_1()
@@ -533,6 +639,9 @@ impl DownloaderApp {
         if self.updating_app {
             return Err("アプリを更新中です".to_owned());
         }
+        if self.fetching_playlist {
+            return Err("動画一覧を取得中です".to_owned());
+        }
         Ok(trim)
     }
 
@@ -547,7 +656,7 @@ impl DownloaderApp {
     }
 
     fn begin_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.downloading || self.updating_yt_dlp || self.updating_app {
+        if self.downloading || self.fetching_playlist || self.updating_yt_dlp || self.updating_app {
             return;
         }
         let trim = match self.validate() {
@@ -559,18 +668,100 @@ impl DownloaderApp {
         };
 
         let url = self.url.trim().to_owned();
-        let folder = PathBuf::from(self.folder.trim());
+        if playlist::is_collection_url(&url) {
+            self.begin_playlist_fetch(&url, window, cx);
+            return;
+        }
+
         let trim_refs = trim
             .as_ref()
             .map(|(start, end)| (start.as_str(), end.as_str()));
+        self.start_download_process(&url, PlaylistSelection::None, trim_refs, window, cx);
+    }
+
+    fn begin_playlist_fetch(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (sender, receiver) = mpsc::channel();
+        if let Err(error) = playlist::fetch_playlist(url, sender) {
+            self.set_error(&error.to_string(), cx);
+            return;
+        }
+
+        let is_channel =
+            playlist::looks_like_channel_url(url) && !playlist::looks_like_playlist_url(url);
+        self.fetching_playlist = true;
+        self.error_detail = None;
+        self.status = if is_channel {
+            "チャンネルの動画一覧を取得中...".to_owned()
+        } else {
+            "プレイリストの動画一覧を取得中...".to_owned()
+        };
+        self.status_is_error = false;
+        self.active_input = None;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = loop {
+                match receiver.try_recv() {
+                    Ok(result) => break Some(result),
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(TryRecvError::Disconnected) => break None,
+                }
+            };
+
+            let _ = this.update(cx, |this, cx| {
+                this.fetching_playlist = false;
+                match result {
+                    Some(Ok(info)) if info.entries.is_empty() => {
+                        this.set_error("動画が見つかりませんでした", cx);
+                    }
+                    Some(Ok(info)) => {
+                        let count = info.entries.len();
+                        this.playlist_search.clear();
+                        this.playlist_dialog = Some(PlaylistDialogState::new(info));
+                        this.status = format!("{count} 件の動画を検出しました");
+                        this.status_is_error = false;
+                        cx.notify();
+                    }
+                    Some(Err(error)) => {
+                        let message = error.to_string();
+                        this.status = message.lines().next().unwrap_or_default().to_owned();
+                        this.status_is_error = true;
+                        this.error_detail = Some(message);
+                        cx.notify();
+                    }
+                    None => {
+                        this.set_error("動画一覧の取得が予期せず終了しました", cx);
+                    }
+                }
+            });
+        });
+        task.detach();
+    }
+
+    fn start_download_process(
+        &mut self,
+        url: &str,
+        playlist: PlaylistSelection<'_>,
+        trim_refs: Option<(&str, &str)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = PathBuf::from(self.folder.trim());
         let (sender, receiver) = mpsc::channel();
         match downloader::start(
-            &url,
-            &folder,
-            &self.video_quality,
-            fps_value(&self.video_fps),
-            self.output_format,
-            trim_refs,
+            DownloadRequest {
+                url,
+                folder: &folder,
+                quality: &self.video_quality,
+                fps: fps_value(&self.video_fps),
+                output_format: self.output_format,
+                trim: trim_refs,
+                playlist,
+            },
             sender,
         ) {
             Ok(running) => self.running_download = Some(running),
@@ -942,6 +1133,139 @@ impl DownloaderApp {
                 }
             }
         });
+    }
+
+    pub(super) fn toggle_playlist_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.playlist_dialog {
+            if !dialog.selected.remove(&index) {
+                dialog.selected.insert(index);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn select_all_playlist_entries(
+        &mut self,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.playlist_search.clone();
+        if let Some(dialog) = &mut self.playlist_dialog {
+            let indices: Vec<usize> = dialog
+                .visible_entries(&query)
+                .into_iter()
+                .map(|entry| entry.index)
+                .collect();
+            dialog.selected.extend(indices);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_all_playlist_entries(
+        &mut self,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = &mut self.playlist_dialog {
+            dialog.selected.clear();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_playlist_sort(&mut self, mode: PlaylistSortMode, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.playlist_dialog {
+            dialog.sort_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_playlist_dialog(
+        &mut self,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.playlist_dialog = None;
+        self.active_input = None;
+        cx.notify();
+    }
+
+    pub(super) fn download_all_playlist(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.playlist_dialog.take() else {
+            return;
+        };
+        self.active_input = None;
+        let trim = match self.validate() {
+            Ok(trim) => trim,
+            Err(message) => {
+                self.set_error(&message, cx);
+                return;
+            }
+        };
+        let trim_refs = trim
+            .as_ref()
+            .map(|(start, end)| (start.as_str(), end.as_str()));
+        self.start_download_process(
+            &dialog.info.normalized_url,
+            PlaylistSelection::All,
+            trim_refs,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn download_selected_playlist(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.playlist_dialog.take() else {
+            return;
+        };
+        self.active_input = None;
+        let mut indices: Vec<usize> = dialog
+            .visible_entries("")
+            .into_iter()
+            .filter(|entry| dialog.selected.contains(&entry.index))
+            .map(|entry| entry.index)
+            .collect();
+        if indices.is_empty() {
+            self.playlist_dialog = Some(dialog);
+            return;
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        let items = indices
+            .into_iter()
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let trim = match self.validate() {
+            Ok(trim) => trim,
+            Err(message) => {
+                self.set_error(&message, cx);
+                return;
+            }
+        };
+        let trim_refs = trim
+            .as_ref()
+            .map(|(start, end)| (start.as_str(), end.as_str()));
+        self.start_download_process(
+            &dialog.info.normalized_url,
+            PlaylistSelection::Items(&items),
+            trim_refs,
+            window,
+            cx,
+        );
     }
 
     fn set_error(&mut self, message: &str, cx: &mut Context<Self>) {
