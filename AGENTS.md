@@ -39,10 +39,11 @@ SagamiDLP/
 ├─ img/                    # README 用画像
 ├─ installer/
 │  └─ main.wxs             # WiX Toolset v5 用 MSI 定義（インストール先・ショートカット選択）
-├─ sagami-dlp-i18n/
-│  ├─ Cargo.toml           # 翻訳クレート定義
-│  └─ src/
-│     └─ lib.rs            # 対応言語、翻訳テーブル、翻訳テスト
+├─ crates/
+│  └─ sagami-dlp-i18n/
+│     ├─ Cargo.toml        # 翻訳クレート定義
+│     └─ src/
+│        └─ lib.rs         # 対応言語、翻訳テーブル、翻訳テスト
 ├─ src/
 │  ├─ main.rs              # エントリポイント (tracing 初期化、設定読込、gpui 起動)
 │  ├─ lib.rs               # ライブラリクレートの公開モジュール定義
@@ -88,7 +89,7 @@ SagamiDLP/
 - **引数の数**:
   - `clippy::too_many_arguments`（上限 7 個）に抵触しないよう、関連するパラメータは `DownloadRequest` や `DownloadTarget` のような構造体にまとめる。
 - **UI とロジックの分離**:
-  - UI の翻訳は `sagami-dlp-i18n/src/lib.rs` の `translate` を使う。日本語文言を翻訳キーとして登録し、画面に出す固定文言は `DownloaderApp::t` などを通して表示する。未登録キーはそのまま表示されるため、新しい文言を追加するときは英語・中国語（簡体字）・韓国語の訳も登録する。
+  - UI の翻訳は `crates/sagami-dlp-i18n/src/lib.rs` の `translate` を使う。日本語文言を翻訳キーとして登録し、画面に出す固定文言は `DownloaderApp::t` などを通して表示する。未登録キーはそのまま表示されるため、新しい文言を追加するときは英語・中国語（簡体字）・韓国語の訳も登録する。
   - `{count}` や `{version}` などの動的値は翻訳テンプレートを先に翻訳し、その後プレースホルダーを置換する。yt-dlp から取得したタイトル・言語名などの外部データは翻訳キーとして扱わない。
   - 表示用に翻訳する選択肢と、設定保存やダウンロード処理で使う内部値が異なる場合は、内部値を変更せず表示時に翻訳する。
   - 画面全体の状態とイベント処理は [src/ui/mod.rs](file:///D:/dev/SagamiDLP/src/ui/mod.rs)、入力欄のフォーカス・入力履歴は `src/ui/input.rs`、プレイリスト選択状態やソートは `src/ui/playlist_dialog.rs`、レイアウト描画は [src/ui/screen.rs](file:///D:/dev/SagamiDLP/src/ui/screen.rs)、汎用部品は [src/ui/components.rs](file:///D:/dev/SagamiDLP/src/ui/components.rs) に配置する。
@@ -125,7 +126,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 
 # 翻訳クレートのユニットテスト（ルートの cargo test とは別に実行）
-cargo test --manifest-path sagami-dlp-i18n\Cargo.toml
+cargo test --manifest-path crates\sagami-dlp-i18n\Cargo.toml
 
 # デバッグ / リリースビルド（更新ヘルパーもビルド）と実行
 cargo build --release
@@ -148,7 +149,7 @@ cargo build --release --bin sagami-update-helper
      2. `cargo clippy --all-targets -- -D warnings`
      3. `cargo test`
 2. **ユニットテストの追加**:
-   - 翻訳を追加・変更した場合は、`cargo test --manifest-path sagami-dlp-i18n\Cargo.toml` を実行し、対応する全言語の訳と、動的テンプレートのプレースホルダーが保持されることを確認すること。
+   - 翻訳を追加・変更した場合は、`cargo test --manifest-path crates\sagami-dlp-i18n\Cargo.toml` を実行し、対応する全言語の訳と、動的テンプレートのプレースホルダーが保持されることを確認すること。
    - 引数組み立て、出力パース、文字列整形、状態履歴、選択反転、チェックサム検証などを追加・変更した場合は、UI ウィンドウを起動せずに検証できる関数・構造体として切り出し、各モジュールの `#[cfg(test)] mod tests` にテストを追加すること。
    - `yt-dlp -F` の音声言語パース、言語別フォーマット選択、ファイル名テンプレートを変更した場合は、代表的な言語コード（例: `ak`）と候補がない場合のフォールバックをユニットテストで確認すること。
    - `yt-dlp --list-subs` のパースや字幕保存引数を変更した場合は、手動字幕・自動字幕の候補パース、選択言語、SRT 変換引数をユニットテストで確認すること。
