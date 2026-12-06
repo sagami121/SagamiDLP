@@ -36,7 +36,7 @@ SagamiDLP/
 ├─ bin/                    # 開発・同梱用の yt-dlp.exe / ffmpeg.exe
 ├─ img/                    # README 用画像
 ├─ installer/
-│  └─ main.wxs             # WiX Toolset v5 用 MSI インストーラ定義
+│  └─ main.wxs             # WiX Toolset v5 用 MSI 定義（インストール先・ショートカット選択）
 ├─ src/
 │  ├─ main.rs              # エントリポイント (tracing 初期化、設定読込、gpui 起動)
 │  ├─ lib.rs               # ライブラリクレートの公開モジュール定義
@@ -89,6 +89,8 @@ SagamiDLP/
 - **非同期・スレッド処理**:
   - `yt-dlp` の実行や一覧取得などの重い I/O 処理は別スレッドで実行し、`std::sync::mpsc` チャネル経由で UI へイベントを通知する。
   - MSI 更新は `src/bin/update_helper.rs` の独立プロセスに委譲する。ヘルパーは `%TEMP%` から実行し、親アプリの終了後に MSI を待機実行してからアプリを再起動する（インストール先のヘルパー自身をロックしないため）。
+- **インストーラー**:
+  - `installer/main.wxs` の標準 UI では、スタートメニューのショートカットを作成するかどうかを選択できる。初期値は作成する設定とする。
 - **`unsafe` コード**:
   - 原則使用しない。Win32 API 呼び出し等でやむを得ず使用する場合は、`// SAFETY: ...` コメントで安全性の根拠を明記する。
 - **テストの移植性**:
