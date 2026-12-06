@@ -75,13 +75,63 @@ fn ensure_writable_yt_dlp(current: &Path) -> Result<PathBuf, AppError> {
         .file_name()
         .unwrap_or_else(|| std::ffi::OsStr::new("yt-dlp.exe"));
     let target = target_dir.join(file_name);
-    fs::copy(current, &target).map_err(AppError::SpawnDownloader)?;
+    copy_updater_safely(current, &target)?;
     tracing::info!(
         source = %current.display(),
         target = %target.display(),
         "Copied yt-dlp to user-writable directory for update"
     );
     Ok(target)
+}
+
+fn copy_updater_safely(source: &Path, target: &Path) -> Result<(), AppError> {
+    let temporary = target.with_extension(format!("{}.tmp", process::id()));
+    fs::copy(source, &temporary).map_err(|source| AppError::PrepareUpdater {
+        path: temporary.clone(),
+        source,
+    })?;
+    let copied_is_valid =
+        fs::metadata(&temporary).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
+    if !copied_is_valid {
+        let _ = fs::remove_file(&temporary);
+        return Err(AppError::PrepareUpdater {
+            path: temporary,
+            source: std::io::Error::other("コピーした実行ファイルが空です"),
+        });
+    }
+
+    let backup = target.with_extension(format!("{}.bak", process::id()));
+    let had_target = target.exists();
+    if had_target {
+        if backup.exists() {
+            fs::remove_file(&backup).map_err(|source| AppError::PrepareUpdater {
+                path: backup.clone(),
+                source,
+            })?;
+        }
+        fs::rename(target, &backup).map_err(|source| AppError::PrepareUpdater {
+            path: target.to_path_buf(),
+            source,
+        })?;
+    }
+
+    if let Err(source) = fs::rename(&temporary, target) {
+        if had_target {
+            let _ = fs::rename(&backup, target);
+        }
+        let _ = fs::remove_file(&temporary);
+        return Err(AppError::PrepareUpdater {
+            path: target.to_path_buf(),
+            source,
+        });
+    }
+    if had_target {
+        fs::remove_file(&backup).map_err(|source| AppError::PrepareUpdater {
+            path: backup,
+            source,
+        })?;
+    }
+    Ok(())
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -143,7 +193,58 @@ fn parse_update_output(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_update_output;
+    use super::{copy_updater_safely, parse_update_output};
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn safely_replaces_an_existing_user_writable_copy() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be valid")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("sagami-updater-copy-{unique}"));
+        fs::create_dir(&folder).expect("temporary test directory should be created");
+        let source = folder.join("source.exe");
+        let target = folder.join("yt-dlp.exe");
+        fs::write(&source, b"new executable").expect("source should be written");
+        fs::write(&target, b"old executable").expect("old target should be written");
+
+        copy_updater_safely(&source, &target).expect("copy should succeed");
+        assert_eq!(
+            fs::read(&target).expect("target should exist"),
+            b"new executable"
+        );
+        assert_eq!(
+            fs::read_dir(&folder)
+                .expect("directory should be readable")
+                .count(),
+            2
+        );
+        fs::remove_dir_all(folder).expect("temporary directory should be removed");
+    }
+
+    #[test]
+    fn leaves_existing_updater_intact_if_source_copy_fails() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be valid")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("sagami-updater-failure-{unique}"));
+        fs::create_dir(&folder).expect("temporary test directory should be created");
+        let source = folder.join("missing.exe");
+        let target = folder.join("yt-dlp.exe");
+        fs::write(&target, b"old executable").expect("old target should be written");
+
+        assert!(copy_updater_safely(&source, &target).is_err());
+        assert_eq!(
+            fs::read(&target).expect("old target should remain"),
+            b"old executable"
+        );
+        fs::remove_dir_all(folder).expect("temporary directory should be removed");
+    }
 
     #[test]
     fn parses_up_to_date_yt_dlp_output() {
