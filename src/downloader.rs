@@ -1,5 +1,5 @@
 use crate::{
-    config::{FilenameTemplate, OutputFormat},
+    config::{AudioLanguage, AudioQuality, FilenameTemplate, OutputFormat},
     error::AppError,
 };
 use std::{
@@ -108,6 +108,8 @@ pub struct DownloadRequest<'a> {
     pub quality: &'a str,
     pub fps: &'a str,
     pub output_format: OutputFormat,
+    pub audio_quality: AudioQuality,
+    pub audio_language: AudioLanguage,
     pub filename_template: FilenameTemplate,
     pub trim: Option<(&'a str, &'a str)>,
     pub playlist: PlaylistSelection<'a>,
@@ -497,7 +499,7 @@ fn is_media_file(path: &Path) -> bool {
         .is_some_and(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mp3" | "m4a"
+                "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mp3" | "m4a" | "wav"
             )
         })
 }
@@ -580,15 +582,22 @@ fn build_args_with_js_runtimes(
     }
 
     if request.output_format.is_audio() {
+        let audio_selector = match request.audio_language.language_code() {
+            Some(language) => format!("ba[language^={language}]/ba/b"),
+            None => "ba/b".to_owned(),
+        };
         args.extend([
             "-f".to_owned(),
-            "ba/b".to_owned(),
+            audio_selector,
             "-x".to_owned(),
             "--audio-format".to_owned(),
             request.output_format.as_str().to_owned(),
         ]);
-        if matches!(request.output_format, OutputFormat::Mp3) {
-            args.extend(["--audio-quality".to_owned(), "320K".to_owned()]);
+        if request.output_format.supports_audio_quality() {
+            args.extend([
+                "--audio-quality".to_owned(),
+                request.audio_quality.yt_dlp_value().to_owned(),
+            ]);
         }
     } else {
         let mut video_selector = "bv*".to_owned();
@@ -603,9 +612,20 @@ fn build_args_with_js_runtimes(
         if request.fps != "Any" && request.fps.parse::<u32>().is_ok() {
             video_selector.push_str(&format!("[fps<={}]", request.fps));
         }
+        let format_selector = match request.audio_language.language_code() {
+            Some(language) => {
+                let language_video_selector = video_selector.replacen("bv*", "bv", 1);
+                format!(
+                    "{language_video_selector}+ba[language^={language}][acodec*=mp4a]/{language_video_selector}+ba[language^={language}][ext=m4a]/{language_video_selector}+ba[language^={language}]/{video_selector}+ba[acodec*=mp4a]/{video_selector}+ba[ext=m4a]/{video_selector}+ba/b[ext=mp4]/b"
+                )
+            }
+            None => format!(
+                "{video_selector}+ba[acodec*=mp4a]/{video_selector}+ba[ext=m4a]/{video_selector}+ba/b[ext=mp4]/b"
+            ),
+        };
         args.extend([
             "-f".to_owned(),
-            format!("{video_selector}+ba[acodec*=mp4a]/{video_selector}+ba[ext=m4a]/{video_selector}+ba/b[ext=mp4]/b"),
+            format_selector,
             "--format-sort".to_owned(),
             "res,fps,vcodec:avc".to_owned(),
             "--merge-output-format".to_owned(),
@@ -754,10 +774,11 @@ use std::os::windows::process::CommandExt;
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadRequest, FilenameTemplate, OutputFormat, PlaylistProgress, PlaylistSelection,
-        build_args, build_args_with_js_runtimes, decode_process_output, find_new_output,
-        has_http_scheme, is_media_file, needs_js_runtime_hint, parse_output_path,
-        parse_playlist_item, parse_progress_info, parse_time,
+        AudioLanguage, AudioQuality, DownloadRequest, FilenameTemplate, OutputFormat,
+        PlaylistProgress, PlaylistSelection, build_args, build_args_with_js_runtimes,
+        decode_process_output, find_new_output, has_http_scheme, is_media_file,
+        needs_js_runtime_hint, parse_output_path, parse_playlist_item, parse_progress_info,
+        parse_time,
     };
     use std::{
         collections::HashSet,
@@ -827,6 +848,8 @@ mod tests {
                 quality: "1080p",
                 fps: "Any",
                 output_format: OutputFormat::Mp4,
+                audio_quality: AudioQuality::default(),
+                audio_language: AudioLanguage::Auto,
                 filename_template: FilenameTemplate::default(),
                 trim: None,
                 playlist: PlaylistSelection::None,
@@ -878,6 +901,8 @@ mod tests {
                 quality: "1080p",
                 fps: "60",
                 output_format: OutputFormat::Mp4,
+                audio_quality: AudioQuality::default(),
+                audio_language: AudioLanguage::Auto,
                 filename_template: FilenameTemplate::DateTitle,
                 trim: Some(("0:10", "0:30")),
                 playlist: PlaylistSelection::None,
@@ -913,7 +938,11 @@ mod tests {
 
     #[test]
     fn builds_audio_extraction_arguments_without_merge_format() {
-        for (format, label) in [(OutputFormat::Mp3, "mp3"), (OutputFormat::M4a, "m4a")] {
+        for (format, label) in [
+            (OutputFormat::Mp3, "mp3"),
+            (OutputFormat::M4a, "m4a"),
+            (OutputFormat::Wav, "wav"),
+        ] {
             let args = build_args(
                 Some(Path::new("C:\\tools\\ffmpeg.exe")),
                 &DownloadRequest {
@@ -922,6 +951,8 @@ mod tests {
                     quality: "1080p",
                     fps: "60",
                     output_format: format,
+                    audio_quality: AudioQuality::Kbps256,
+                    audio_language: AudioLanguage::Auto,
                     filename_template: FilenameTemplate::default(),
                     trim: None,
                     playlist: PlaylistSelection::None,
@@ -940,9 +971,42 @@ mod tests {
             );
             assert_eq!(
                 args.windows(2)
-                    .any(|pair| pair == ["--audio-quality", "320K"]),
-                matches!(format, OutputFormat::Mp3)
+                    .any(|pair| pair == ["--audio-quality", "256K"]),
+                format.supports_audio_quality()
             );
+        }
+    }
+
+    #[test]
+    fn prefers_requested_audio_language_and_keeps_a_fallback() {
+        for output_format in [OutputFormat::Mp4, OutputFormat::Mp3] {
+            let args = build_args(
+                Some(Path::new("C:\\tools\\ffmpeg.exe")),
+                &DownloadRequest {
+                    url: "https://youtu.be/example",
+                    folder: Path::new("C:\\Videos"),
+                    quality: "1080p",
+                    fps: "Any",
+                    output_format,
+                    audio_quality: AudioQuality::default(),
+                    audio_language: AudioLanguage::Japanese,
+                    filename_template: FilenameTemplate::default(),
+                    trim: None,
+                    playlist: PlaylistSelection::None,
+                },
+            );
+            let selector = args
+                .windows(2)
+                .find(|pair| pair[0] == "-f")
+                .map(|pair| pair[1].as_str())
+                .expect("format selector should be present");
+
+            assert!(selector.contains("ba[language^=ja]"));
+            if output_format.is_audio() {
+                assert!(selector.ends_with("/ba/b"));
+            } else {
+                assert!(selector.contains("+ba[acodec*=mp4a]"));
+            }
         }
     }
 
@@ -950,6 +1014,7 @@ mod tests {
     fn recognizes_audio_files_as_download_outputs() {
         assert!(is_media_file(Path::new("clip.mp3")));
         assert!(is_media_file(Path::new("clip.m4a")));
+        assert!(is_media_file(Path::new("clip.wav")));
     }
 
     #[test]

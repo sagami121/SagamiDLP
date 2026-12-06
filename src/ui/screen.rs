@@ -297,7 +297,7 @@ impl DownloaderApp {
                         div()
                             .text_sm()
                             .text_color(rgb(MUTED))
-                            .child("URLを貼り付けて、形式と画質を選ぶだけ"),
+                            .child("URLを貼り付けて、形式・画質・音声を設定"),
                     ),
             )
             // URL
@@ -440,10 +440,11 @@ impl DownloaderApp {
                                     .gap_1()
                                     .child(section_label("詳細設定"))
                                     .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                        "{} · {} · {} · {}",
+                                        "{} · {} · {} · {} · {}",
                                         self.output_format.label(),
                                         self.video_quality,
                                         self.video_fps,
+                                        self.audio_language.label(),
                                         self.filename_template.label()
                                     ))),
                             )
@@ -524,6 +525,50 @@ impl DownloaderApp {
                                                 ),
                                             ))
                                             .child(captioned(
+                                                "音声品質（MP3 / M4A）",
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(self.segmented(
+                                                        "audio-quality",
+                                                        &AudioQuality::LABELS,
+                                                        self.audio_quality.label(),
+                                                        self.output_format.supports_audio_quality(),
+                                                        Self::set_audio_quality,
+                                                        cx,
+                                                    ))
+                                                    .child(hint(
+                                                        if self.output_format == OutputFormat::Wav {
+                                                            "WAV は非圧縮のため品質設定は適用されません"
+                                                        } else if self.output_format.supports_audio_quality() {
+                                                            "ビットレートが高いほど音質・ファイルサイズが大きくなります"
+                                                        } else {
+                                                            "音声形式を選択すると設定できます"
+                                                        },
+                                                        MUTED,
+                                                    )),
+                                            ))
+                                            .child(captioned(
+                                                "音声言語",
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(self.segmented(
+                                                        "audio-language",
+                                                        &AudioLanguage::LABELS,
+                                                        self.audio_language.label(),
+                                                        true,
+                                                        Self::set_audio_language,
+                                                        cx,
+                                                    ))
+                                                    .child(hint(
+                                                        "指定した言語がない場合は、利用可能な音声に切り替えます",
+                                                        MUTED,
+                                                    )),
+                                            ))
+                                            .child(captioned(
                                                 "ファイル名",
                                                 div()
                                                     .flex()
@@ -546,7 +591,7 @@ impl DownloaderApp {
                                     )
                                     .with_animation(anim_id, animation, move |this, delta| {
                                         let progress = if opening { delta } else { 1.0 - delta };
-                                        this.max_h(px(330.0 * progress))
+                                        this.max_h(px(470.0 * progress))
                                             .pt(px(4.0 * progress))
                                             .mt(px(-12.0 * (1.0 - progress)))
                                             .opacity((progress * 1.4).min(1.0))

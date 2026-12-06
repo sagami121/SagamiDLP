@@ -3,7 +3,9 @@ use gpui::{
     px, rgb,
 };
 use sagami_youtube_downloader::{
-    config::{AppConfig, FilenameTemplate, HistoryEntry, OutputFormat},
+    config::{
+        AppConfig, AudioLanguage, AudioQuality, FilenameTemplate, HistoryEntry, OutputFormat,
+    },
     downloader::{
         self, DownloadEvent, DownloadRequest, PlaylistProgress, PlaylistSelection, ProgressInfo,
         RunningDownload,
@@ -84,6 +86,8 @@ pub struct DownloaderApp {
     video_quality: String,
     video_fps: String,
     output_format: OutputFormat,
+    audio_quality: AudioQuality,
+    audio_language: AudioLanguage,
     filename_template: FilenameTemplate,
     advanced_settings_open: bool,
     advanced_settings_closing: bool,
@@ -128,6 +132,8 @@ impl DownloaderApp {
             video_quality: config.video_quality.clone(),
             video_fps: config.video_fps.clone(),
             output_format: config.output_format,
+            audio_quality: config.audio_quality,
+            audio_language: config.audio_language,
             filename_template: config.filename_template,
             advanced_settings_open: false,
             advanced_settings_closing: false,
@@ -677,6 +683,22 @@ impl DownloaderApp {
         }
     }
 
+    fn set_audio_quality(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        if let Some(quality) = AudioQuality::from_label(label) {
+            self.audio_quality = quality;
+            self.persist_settings();
+            cx.notify();
+        }
+    }
+
+    fn set_audio_language(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        if let Some(language) = AudioLanguage::from_label(label) {
+            self.audio_language = language;
+            self.persist_settings();
+            cx.notify();
+        }
+    }
+
     fn set_filename_template(&mut self, label: &'static str, cx: &mut Context<Self>) {
         if let Some(template) = FilenameTemplate::from_label(label) {
             self.filename_template = template;
@@ -869,6 +891,8 @@ impl DownloaderApp {
                 quality: &self.video_quality,
                 fps: fps_value(&self.video_fps),
                 output_format: self.output_format,
+                audio_quality: self.audio_quality,
+                audio_language: self.audio_language,
                 filename_template: self.filename_template,
                 trim: target.trim,
                 playlist: target.playlist,
@@ -1506,6 +1530,8 @@ impl DownloaderApp {
         self.config.video_quality = self.video_quality.clone();
         self.config.video_fps = self.video_fps.clone();
         self.config.output_format = self.output_format;
+        self.config.audio_quality = self.audio_quality;
+        self.config.audio_language = self.audio_language;
         self.config.filename_template = self.filename_template;
         self.config.trim_enabled = self.trimming_enabled;
         self.config.create_collection_folder = self.create_collection_folder;
