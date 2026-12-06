@@ -304,6 +304,12 @@ pub fn start(
                     }
                     status => {
                         output_tail.extend(stderr_text.lines().map(str::to_owned));
+                        if needs_js_runtime_hint(&output_tail) {
+                            output_tail.push(
+                                "ヒント: YouTube のダウンロードには Node.js または Deno などの JavaScript ランタイムが必要です。"
+                                    .to_owned(),
+                            );
+                        }
                         Err(AppError::DownloadFailed {
                             code: status.code(),
                             output: output_tail.join("\n"),
@@ -515,6 +521,15 @@ pub fn has_http_scheme(url: &str) -> bool {
 }
 
 fn build_args(ffmpeg: Option<&Path>, request: &DownloadRequest<'_>) -> Vec<String> {
+    let js_runtimes = detect_js_runtimes();
+    build_args_with_js_runtimes(ffmpeg, &js_runtimes, request)
+}
+
+fn build_args_with_js_runtimes(
+    ffmpeg: Option<&Path>,
+    js_runtimes: &[(String, PathBuf)],
+    request: &DownloadRequest<'_>,
+) -> Vec<String> {
     let mut args = vec![
         "-P".to_owned(),
         request.folder.to_string_lossy().into_owned(),
@@ -532,6 +547,13 @@ fn build_args(ffmpeg: Option<&Path>, request: &DownloadRequest<'_>) -> Vec<Strin
         "download:PROGRESS:%(progress._percent_str)s|%(progress._speed_str)s|%(progress.eta)s|%(info.title)s"
             .to_owned(),
     ];
+
+    for (runtime, path) in js_runtimes {
+        args.extend([
+            "--js-runtimes".to_owned(),
+            format!("{runtime}:{}", path.display()),
+        ]);
+    }
 
     if let Some(ffmpeg) = ffmpeg {
         args.extend([
@@ -602,6 +624,75 @@ fn build_args(ffmpeg: Option<&Path>, request: &DownloadRequest<'_>) -> Vec<Strin
     args
 }
 
+fn needs_js_runtime_hint(lines: &[String]) -> bool {
+    let missing_runtime = lines
+        .iter()
+        .any(|line| line.contains("No supported JavaScript runtime could be found"));
+    let forbidden = lines.iter().any(|line| line.contains("HTTP Error 403"));
+    missing_runtime && forbidden
+}
+
+fn detect_js_runtimes() -> Vec<(String, PathBuf)> {
+    let mut search_dirs = Vec::new();
+    if let Some(bin_dir) = user_bin_dir() {
+        search_dirs.push(bin_dir);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        search_dirs.push(dir.join("bin"));
+        search_dirs.push(dir.to_path_buf());
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        search_dirs.extend(std::env::split_paths(&path_var));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            search_dirs.push(profile.join(".deno").join("bin"));
+            search_dirs.push(profile.join(".bun").join("bin"));
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            search_dirs.push(
+                local_app_data
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links"),
+            );
+            search_dirs.push(local_app_data.join("Programs").join("nodejs"));
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+            search_dirs.push(program_files.join("nodejs"));
+        }
+        if let Some(program_files_x86) = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from) {
+            search_dirs.push(program_files_x86.join("nodejs"));
+        }
+    }
+
+    let candidates = [
+        ("deno", "deno"),
+        ("node", "node"),
+        ("bun", "bun"),
+        ("quickjs", "qjs"),
+    ];
+    let mut found = Vec::new();
+    for (runtime, binary) in candidates {
+        let filename = if cfg!(windows) {
+            format!("{binary}.exe")
+        } else {
+            binary.to_owned()
+        };
+        if let Some(path) = search_dirs
+            .iter()
+            .map(|dir| dir.join(&filename))
+            .find(|candidate| candidate.is_file())
+        {
+            found.push((runtime.to_owned(), path));
+        }
+    }
+    found
+}
+
 pub(crate) fn user_bin_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|dir| dir.join("SagamiDLP").join("bin"))
 }
@@ -651,8 +742,9 @@ use std::os::windows::process::CommandExt;
 mod tests {
     use super::{
         DownloadRequest, FilenameTemplate, OutputFormat, PlaylistProgress, PlaylistSelection,
-        build_args, decode_process_output, find_new_output, has_http_scheme, is_media_file,
-        parse_output_path, parse_playlist_item, parse_progress_info, parse_time,
+        build_args, build_args_with_js_runtimes, decode_process_output, find_new_output,
+        has_http_scheme, is_media_file, needs_js_runtime_hint, parse_output_path,
+        parse_playlist_item, parse_progress_info, parse_time,
     };
     use std::{
         collections::HashSet,
@@ -705,6 +797,43 @@ mod tests {
             None
         );
         assert_eq!(parse_playlist_item("[download] 42.8% of 10.0MiB"), None);
+    }
+
+    #[test]
+    fn includes_detected_js_runtimes_in_ytdlp_arguments() {
+        let runtimes = vec![(
+            "node".to_owned(),
+            Path::new("C:\\Program Files\\nodejs\\node.exe").to_path_buf(),
+        )];
+        let args = build_args_with_js_runtimes(
+            None,
+            &runtimes,
+            &DownloadRequest {
+                url: "https://youtu.be/example",
+                folder: Path::new("C:\\Videos"),
+                quality: "1080p",
+                fps: "Any",
+                output_format: OutputFormat::Mp4,
+                filename_template: FilenameTemplate::default(),
+                trim: None,
+                playlist: PlaylistSelection::None,
+            },
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--js-runtimes", "node:C:\\Program Files\\nodejs\\node.exe"])
+        );
+    }
+
+    #[test]
+    fn detects_missing_js_runtime_403_pattern() {
+        assert!(needs_js_runtime_hint(&[
+            "WARNING: [youtube] No supported JavaScript runtime could be found.".to_owned(),
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden".to_owned(),
+        ]));
+        assert!(!needs_js_runtime_hint(&[
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden".to_owned(),
+        ]));
     }
 
     #[test]
