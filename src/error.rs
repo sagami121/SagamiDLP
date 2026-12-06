@@ -24,6 +24,13 @@ pub enum AppError {
     #[error("yt-dlp を起動できません: {0}")]
     SpawnDownloader(#[source] io::Error),
 
+    #[error("更新用 yt-dlp を準備できません ({path}): {source}")]
+    PrepareUpdater {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("yt-dlp の出力を読み取れません。")]
     MissingStdout,
 
@@ -59,6 +66,13 @@ pub enum AppError {
 
     #[error("インストーラーを起動できません: {0}")]
     SpawnInstaller(#[source] io::Error),
+
+    #[error("更新ヘルパーを準備できません ({path}): {source}")]
+    PrepareUpdateHelper {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 
     #[error("出力先を読み取れません: {0}")]
     ReadOutputDirectory(#[source] io::Error),
