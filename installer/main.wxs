@@ -26,6 +26,7 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/sagami121/SagamiDLP" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="SagamiDLP を起動する" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="CREATE_SHORTCUT" Value="1" Secure="yes" />
 
     <!-- インストール先: C:\Program Files\SagamiDLP (bin\ に yt-dlp / ffmpeg) -->
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -56,6 +57,7 @@
     <!-- スタートメニューのショートカット -->
     <ComponentGroup Id="Shortcuts">
       <Component Directory="AppMenuFolder">
+        <Condition>CREATE_SHORTCUT = "1"</Condition>
         <Shortcut Id="AppStartMenuShortcut"
                   Name="SagamiDLP"
                   Description="SagamiDLP"
@@ -81,8 +83,21 @@
                   Impersonate="yes"
                   Return="asyncNoWait" />
     <UI>
+      <Dialog Id="ShortcutOptionsDlg" Width="370" Height="270" Title="SagamiDLP セットアップ">
+        <Control Id="DialogTitle" Type="Text" X="15" Y="15" Width="340" Height="20" Text="ショートカットの設定" />
+        <Control Id="Description" Type="Text" X="20" Y="50" Width="330" Height="35" Text="スタートメニューに作成するショートカットを選択してください。" />
+        <Control Id="StartMenuShortcut" Type="CheckBox" X="20" Y="100" Width="330" Height="20" Property="CREATE_SHORTCUT" CheckBoxValue="1" Text="スタートメニューに SagamiDLP のショートカットを作成する" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="戻る" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="次へ" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="キャンセル" />
+      </Dialog>
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="1" />
       <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="1" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="ShortcutOptionsDlg" Order="2" Condition="1" />
+      <Publish Dialog="ShortcutOptionsDlg" Control="Back" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="1" />
+      <Publish Dialog="ShortcutOptionsDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="1" />
+      <Publish Dialog="ShortcutOptionsDlg" Control="Cancel" Event="SpawnDialog" Value="CancelDlg" Order="2" Condition="1" />
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication" Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
     </UI>
   </Package>
