@@ -110,14 +110,16 @@ pub enum FilenameTemplate {
     DateTitle,
     ChannelTitle,
     PlaylistIndexTitle,
+    TitleLanguage,
 }
 
 impl FilenameTemplate {
-    pub const LABELS: [&'static str; 4] = [
+    pub const LABELS: [&'static str; 5] = [
         "タイトル",
         "[投稿日] タイトル",
         "チャンネル - タイトル",
         "番号 - タイトル",
+        "タイトル - 言語",
     ];
 
     pub fn label(self) -> &'static str {
@@ -126,6 +128,7 @@ impl FilenameTemplate {
             Self::DateTitle => "[投稿日] タイトル",
             Self::ChannelTitle => "チャンネル - タイトル",
             Self::PlaylistIndexTitle => "番号 - タイトル",
+            Self::TitleLanguage => "タイトル - 言語",
         }
     }
 
@@ -135,6 +138,7 @@ impl FilenameTemplate {
             "[投稿日] タイトル" => Some(Self::DateTitle),
             "チャンネル - タイトル" => Some(Self::ChannelTitle),
             "番号 - タイトル" => Some(Self::PlaylistIndexTitle),
+            "タイトル - 言語" => Some(Self::TitleLanguage),
             _ => None,
         }
     }
@@ -145,6 +149,9 @@ impl FilenameTemplate {
             Self::DateTitle => "[%(upload_date>%Y-%m-%d|NA)s] %(title)s.%(ext)s",
             Self::ChannelTitle => "%(channel,uploader|不明)s - %(title)s.%(ext)s",
             Self::PlaylistIndexTitle => "%(playlist_index&{:02d} - |)s%(title)s.%(ext)s",
+            Self::TitleLanguage => {
+                "%(title)s - %(requested_formats.1.language,language|不明)s.%(ext)s"
+            }
         }
     }
 
@@ -154,6 +161,7 @@ impl FilenameTemplate {
             Self::DateTitle => format!("例: [2026-01-01] 動画タイトル.{ext}"),
             Self::ChannelTitle => format!("例: チャンネル名 - 動画タイトル.{ext}"),
             Self::PlaylistIndexTitle => format!("例: 01 - 動画タイトル.{ext}"),
+            Self::TitleLanguage => format!("例: 動画タイトル - 日本語.{ext}"),
         }
     }
 }
@@ -289,6 +297,18 @@ mod tests {
         assert!(parsed.audio_language.is_empty());
         assert!(parsed.create_collection_folder);
         assert!(parsed.history.is_empty());
+    }
+
+    #[test]
+    fn title_language_filename_template_uses_selected_format_language() {
+        assert_eq!(
+            FilenameTemplate::TitleLanguage.yt_dlp_template(),
+            "%(title)s - %(requested_formats.1.language,language|不明)s.%(ext)s"
+        );
+        assert_eq!(
+            FilenameTemplate::TitleLanguage.preview("mp3"),
+            "例: 動画タイトル - 日本語.mp3"
+        );
     }
 
     #[test]
