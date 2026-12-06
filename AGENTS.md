@@ -11,6 +11,8 @@
 - **UI フレームワーク**: `gpui` (`0.2.2`)
 - **主な依存クレート**:
   - `serde` + `toml`: 設定・ダウンロード履歴のシリアライズ (`%APPDATA%\SagamiDLP\config.toml`)
+  - `serde_json`: GitHub Releases API 応答の解析
+  - `sha2`: アプリ更新 MSI の SHA-256 検証
   - `thiserror`: 構造化エラー型 `AppError`
   - `dirs`: OS 標準ディレクトリの取得
   - `tracing` / `tracing-subscriber`: 構造化ログ出力
@@ -19,6 +21,7 @@
 - **外部ツール**:
   - `yt-dlp.exe` / `ffmpeg.exe`（`bin/` に配置して利用）
   - YouTube 抽出用の JavaScript ランタイム（環境内の Deno / Node.js / Bun / QuickJS を自動検出し `--js-runtimes` に渡す）
+  - `curl.exe`: GitHub Releases の更新情報と MSI の取得（アプリ実行時の更新処理）
 
 ---
 
@@ -38,16 +41,20 @@ SagamiDLP/
 │  ├─ main.rs              # エントリポイント (tracing 初期化、設定読込、gpui 起動)
 │  ├─ lib.rs               # ライブラリクレートの公開モジュール定義
 │  ├─ config.rs            # AppConfig / 出力形式 / ファイル名テンプレート / 履歴管理
+│  ├─ bin/
+│  │  └─ update_helper.rs  # MSI の完了待ちと更新後のアプリ再起動を行う独立バイナリ
 │  ├─ downloader.rs        # バイナリ・JS ランタイム検出、yt-dlp 引数生成、非同期実行・進捗解析
 │  ├─ error.rs             # AppError 定義 (thiserror)
 │  ├─ playlist.rs          # プレイリスト・チャンネル URL 判定と一覧取得 (--flat-playlist)
 │  ├─ update/
 │  │  ├─ mod.rs            # 更新モジュールの公開定義
-│  │  ├─ yt_dlp.rs         # yt-dlp のアップデート処理
-│  │  └─ app.rs            # GitHub Releases を用いたアプリ本体の更新確認・MSI 起動
+│  │  ├─ yt_dlp.rs         # yt-dlp のアップデート処理・書き込み可能な更新先の準備
+│  │  └─ app.rs            # GitHub Releases の確認・MSI 検証・更新ヘルパー起動
 │  └─ ui/
-│     ├─ mod.rs            # DownloaderApp の状態管理、キー入力・フォーカス・イベント処理
-│     ├─ screen.rs         # Render 実装・各画面カード/モーダルのレイアウト
+│     ├─ mod.rs            # DownloaderApp の状態管理・イベント処理
+│     ├─ input.rs          # 入力欄のフォーカス、Undo/Redo、貼り付け文字列の整形
+│     ├─ playlist_dialog.rs # プレイリスト選択状態、検索結果の並べ替え・選択反転
+│     ├─ screen.rs         # Render 実装・画面カード/モーダルのレイアウト
 │     └─ components.rs     # 共通 UI コンポーネント（ボタン、ラベル、トグルスイッチ等）
 ├─ app.rc                  # Windows リソーススクリプト
 ├─ build.rs                # Windows アイコン埋め込み用ビルドスクリプト
@@ -75,10 +82,13 @@ SagamiDLP/
 - **引数の数**:
   - `clippy::too_many_arguments`（上限 7 個）に抵触しないよう、関連するパラメータは `DownloadRequest` や `DownloadTarget` のような構造体にまとめる。
 - **UI とロジックの分離**:
-  - 状態変更・イベント処理・入力制御は [src/ui/mod.rs](file:///D:/dev/SagamiDLP/src/ui/mod.rs)、レイアウト描画は [src/ui/screen.rs](file:///D:/dev/SagamiDLP/src/ui/screen.rs)、汎用部品は [src/ui/components.rs](file:///D:/dev/SagamiDLP/src/ui/components.rs) に配置する。
+  - 画面全体の状態とイベント処理は [src/ui/mod.rs](file:///D:/dev/SagamiDLP/src/ui/mod.rs)、入力欄のフォーカス・入力履歴は `src/ui/input.rs`、プレイリスト選択状態やソートは `src/ui/playlist_dialog.rs`、レイアウト描画は [src/ui/screen.rs](file:///D:/dev/SagamiDLP/src/ui/screen.rs)、汎用部品は [src/ui/components.rs](file:///D:/dev/SagamiDLP/src/ui/components.rs) に配置する。
+  - クリップボードからの URL 自動検出は空の URL 欄に有効な YouTube URL がある場合のみ行う。
+  - プレイリストの選択反転は検索結果に表示されている項目だけを対象とする。
   - 各テキスト入力欄はそれぞれ専用の `FocusHandle` を持ち、1 つの `FocusHandle` を複数要素で使い回さない。
 - **非同期・スレッド処理**:
   - `yt-dlp` の実行や一覧取得などの重い I/O 処理は別スレッドで実行し、`std::sync::mpsc` チャネル経由で UI へイベントを通知する。
+  - MSI 更新は `src/bin/update_helper.rs` の独立プロセスに委譲する。ヘルパーは `%TEMP%` から実行し、親アプリの終了後に MSI を待機実行してからアプリを再起動する（インストール先のヘルパー自身をロックしないため）。
 - **`unsafe` コード**:
   - 原則使用しない。Win32 API 呼び出し等でやむを得ず使用する場合は、`// SAFETY: ...` コメントで安全性の根拠を明記する。
 - **テストの移植性**:
@@ -94,17 +104,18 @@ CI（[.github/workflows/ci.yml](file:///D:/dev/SagamiDLP/.github/workflows/ci.ym
 # フォーマットチェック（整形する場合は cargo fmt）
 cargo fmt --check
 
-# リンター（警告はすべてエラー扱い）
-cargo clippy -- -D warnings
-# テストコードも含めて厳格にチェックする場合
+# リンター（全ターゲット、警告はすべてエラー扱い）
 cargo clippy --all-targets -- -D warnings
 
 # ユニットテストの実行
 cargo test
 
-# デバッグ / リリースビルドと実行
+# デバッグ / リリースビルド（更新ヘルパーもビルド）と実行
 cargo build --release
 cargo run --release
+
+# 独立した MSI 更新ヘルパーのみビルド
+cargo build --release --bin sagami-update-helper
 ```
 
 > **Windows 環境での補足**:
@@ -117,10 +128,10 @@ cargo run --release
 1. **変更後の検証を必須とする**:
    - Rust コードを変更した後は、必ず以下の順序でコマンドを実行し、エラーや警告がないことを確認すること。
      1. `cargo fmt --check`（差分があれば `cargo fmt` で整形）
-     2. `cargo clippy --all-targets -- -D warnings`（最低でも `cargo clippy -- -D warnings`）
+     2. `cargo clippy --all-targets -- -D warnings`
      3. `cargo test`
 2. **ユニットテストの追加**:
-   - 引数組み立て、出力パース、文字列整形、状態履歴ロジックなどを追加・変更した場合は、UI ウィンドウを起動せずに検証可能な純粋関数・構造体として切り出し、各モジュールの `#[cfg(test)] mod tests` にテストを追加すること。
+   - 引数組み立て、出力パース、文字列整形、状態履歴、選択反転、チェックサム検証などを追加・変更した場合は、UI ウィンドウを起動せずに検証できる関数・構造体として切り出し、各モジュールの `#[cfg(test)] mod tests` にテストを追加すること。
 3. **既存機能の回帰防止**:
    - CI と同じ条件（`-D warnings` や英語環境でのテスト実行）を常に意識して実装すること。
    - ユーザーに表示する文言（エラーメッセージ、ステータス表示、ボタンラベル等）は、既存の日本語表現とトーンを統一すること。
