@@ -1,0 +1,35 @@
+name: 機能要望・改善提案
+description: 新しい機能の追加や既存機能の改善を提案します
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        機能のご要望・改善提案ありがとうございます。以下の項目をご記入ください。
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 提案内容
+      description: どのような機能・改善が欲しいかを教えてください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 背景・課題
+      description: この機能が必要だと感じた理由や、現在困っている点があれば教えてください。
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 想定する動作・UI イメージ
+      description: 具体的な操作イメージや表示方法の案があればご記入ください。
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 補足
+      description: 参考スクリーンショットや関連情報があればご記入ください。

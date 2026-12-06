@@ -1,0 +1,93 @@
+name: バグ報告
+description: アプリの不具合やダウンロード失敗などの問題を報告します
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        不具合のご報告ありがとうございます。原因調査のため、わかる範囲で以下の項目をご記入ください。
+        ※ ログやスクリーンショットを共有する際は、URL や保存先パスなどの個人情報が含まれていないか事前にご確認ください。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 問題の概要
+      description: 何が起きたのかを簡潔に教えてください。
+      placeholder: 例：プレイリストのダウンロード中に 403 エラーで停止する
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順
+      description: 問題が発生するまでの操作手順を教えてください。
+      placeholder: |
+        1. URL 欄に〇〇を入力
+        2. 形式を MP4、画質を 1080p に設定
+        3. 「ダウンロードを開始」をクリック
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待される動作
+      description: 本来どう動くべきだったかをご記入ください。
+
+  - type: input
+    id: app_version
+    attributes:
+      label: SagamiDLP のバージョン
+      description: 画面右下のステータスバーに表示されているバージョン（例：v0.3.0）
+      placeholder: v0.3.0
+    validations:
+      required: true
+
+  - type: input
+    id: os_version
+    attributes:
+      label: OS
+      description: ご利用の Windows バージョン
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target_type
+    attributes:
+      label: ダウンロード対象
+      options:
+        - 単体動画
+        - プレイリスト
+        - チャンネル
+        - その他（設定や更新など）
+    validations:
+      required: false
+
+  - type: dropdown
+    id: output_format
+    attributes:
+      label: 出力形式
+      options:
+        - MP4
+        - MKV
+        - MP3
+        - M4A
+        - 該当なし
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: エラーメッセージ・ログ
+      description: 画面に表示されたエラー詳細や、コンソール出力があれば貼り付けてください。
+      render: text
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 補足・スクリーンショット
+      description: 画面のスクリーンショットや、その他の補足情報があればご記入ください。
