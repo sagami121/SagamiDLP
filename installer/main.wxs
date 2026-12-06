@@ -56,8 +56,7 @@
 
     <!-- スタートメニューのショートカット -->
     <ComponentGroup Id="Shortcuts">
-      <Component Directory="AppMenuFolder">
-        <Condition>CREATE_SHORTCUT = "1"</Condition>
+      <Component Directory="AppMenuFolder" Condition="CREATE_SHORTCUT = &quot;1&quot;">
         <Shortcut Id="AppStartMenuShortcut"
                   Name="SagamiDLP"
                   Description="SagamiDLP"
