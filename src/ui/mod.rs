@@ -960,11 +960,13 @@ impl DownloaderApp {
             .map(|(start, end)| (start.as_str(), end.as_str()));
         let folder = PathBuf::from(self.folder.trim());
         self.start_download_process(
-            &url,
-            folder,
-            PlaylistSelection::None,
-            None,
-            trim_refs,
+            DownloadTarget {
+                url: &url,
+                folder,
+                playlist: PlaylistSelection::None,
+                playlist_total: None,
+                trim: trim_refs,
+            },
             window,
             cx,
         );
@@ -1035,26 +1037,22 @@ impl DownloaderApp {
 
     fn start_download_process(
         &mut self,
-        url: &str,
-        folder: PathBuf,
-        playlist: PlaylistSelection<'_>,
-        playlist_total: Option<usize>,
-        trim_refs: Option<(&str, &str)>,
+        target: DownloadTarget<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_collection = !matches!(playlist, PlaylistSelection::None);
+        let is_collection = !matches!(target.playlist, PlaylistSelection::None);
         let (sender, receiver) = mpsc::channel();
         match downloader::start(
             DownloadRequest {
-                url,
-                folder: &folder,
+                url: target.url,
+                folder: &target.folder,
                 quality: &self.video_quality,
                 fps: fps_value(&self.video_fps),
                 output_format: self.output_format,
                 filename_template: self.filename_template,
-                trim: trim_refs,
-                playlist,
+                trim: target.trim,
+                playlist: target.playlist,
             },
             sender,
         ) {
@@ -1069,7 +1067,8 @@ impl DownloaderApp {
         self.active_download_is_collection = is_collection;
         self.download_started_at = Some(Instant::now());
         self.progress_info = None;
-        self.playlist_progress = playlist_total
+        self.playlist_progress = target
+            .playlist_total
             .filter(|&total| total > 0)
             .map(|total| PlaylistProgress { current: 0, total });
         self.last_output = None;
@@ -1564,11 +1563,13 @@ impl DownloaderApp {
             .map(|(start, end)| (start.as_str(), end.as_str()));
         let folder = self.collection_download_folder(&dialog.info);
         self.start_download_process(
-            &dialog.info.normalized_url,
-            folder,
-            PlaylistSelection::All,
-            Some(dialog.info.entries.len()),
-            trim_refs,
+            DownloadTarget {
+                url: &dialog.info.normalized_url,
+                folder,
+                playlist: PlaylistSelection::All,
+                playlist_total: Some(dialog.info.entries.len()),
+                trim: trim_refs,
+            },
             window,
             cx,
         );
@@ -1615,11 +1616,13 @@ impl DownloaderApp {
             .map(|(start, end)| (start.as_str(), end.as_str()));
         let folder = self.collection_download_folder(&dialog.info);
         self.start_download_process(
-            &dialog.info.normalized_url,
-            folder,
-            PlaylistSelection::Items(&items),
-            Some(selected_count),
-            trim_refs,
+            DownloadTarget {
+                url: &dialog.info.normalized_url,
+                folder,
+                playlist: PlaylistSelection::Items(&items),
+                playlist_total: Some(selected_count),
+                trim: trim_refs,
+            },
             window,
             cx,
         );
@@ -1646,6 +1649,14 @@ impl DownloaderApp {
             self.status_is_error = true;
         }
     }
+}
+
+struct DownloadTarget<'a> {
+    url: &'a str,
+    folder: PathBuf,
+    playlist: PlaylistSelection<'a>,
+    playlist_total: Option<usize>,
+    trim: Option<(&'a str, &'a str)>,
 }
 
 fn fps_value(value: &str) -> &str {
