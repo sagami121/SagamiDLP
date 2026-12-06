@@ -1,0 +1,126 @@
+# AGENTS.md
+
+このドキュメントは、SagamiDLP リポジトリで開発を行う AI エージェント向けのガイドラインです。
+
+---
+
+## 1. プロジェクト概要と技術スタック
+
+- **概要**: `yt-dlp` と `ffmpeg` を内部で呼び出し、動画・音声のダウンロード、トリミング、プレイリスト/チャンネル選択ダウンロードを行う Windows 向けデスクトップアプリ（パッケージ名: `sagami-youtube-downloader`）。
+- **言語 / Edition**: Rust（Edition 2024、Rust 1.88 以降推奨）
+- **UI フレームワーク**: `gpui` (`0.2.2`)
+- **主な依存クレート**:
+  - `serde` + `toml`: 設定・ダウンロード履歴のシリアライズ (`%APPDATA%\SagamiDLP\config.toml`)
+  - `thiserror`: 構造化エラー型 `AppError`
+  - `dirs`: OS 標準ディレクトリの取得
+  - `tracing` / `tracing-subscriber`: 構造化ログ出力
+  - `windows-sys`: Win32 API（プロセス出力の ANSI デコードなど）
+  - `embed-resource` (`build-dependencies`): Windows 実行ファイルへのアイコン埋め込み
+- **外部ツール**:
+  - `yt-dlp.exe` / `ffmpeg.exe`（`bin/` に配置して利用）
+  - YouTube 抽出用の JavaScript ランタイム（環境内の Deno / Node.js / Bun / QuickJS を自動検出し `--js-runtimes` に渡す）
+
+---
+
+## 2. ディレクトリ構成と各フォルダの役割
+
+```text
+SagamiDLP/
+├─ .github/workflows/
+│  ├─ ci.yml               # push / pull_request 時の fmt, clippy, test チェック
+│  └─ release.yml          # リリースビルド・配布ワークフロー
+├─ assets/                 # アプリケーションアイコン (.ico)
+├─ bin/                    # 開発・同梱用の yt-dlp.exe / ffmpeg.exe
+├─ img/                    # README 用画像
+├─ installer/
+│  └─ main.wxs             # WiX Toolset v5 用 MSI インストーラ定義
+├─ src/
+│  ├─ main.rs              # エントリポイント (tracing 初期化、設定読込、gpui 起動)
+│  ├─ lib.rs               # ライブラリクレートの公開モジュール定義
+│  ├─ config.rs            # AppConfig / 出力形式 / ファイル名テンプレート / 履歴管理
+│  ├─ downloader.rs        # バイナリ・JS ランタイム検出、yt-dlp 引数生成、非同期実行・進捗解析
+│  ├─ error.rs             # AppError 定義 (thiserror)
+│  ├─ playlist.rs          # プレイリスト・チャンネル URL 判定と一覧取得 (--flat-playlist)
+│  ├─ update/
+│  │  ├─ mod.rs            # 更新モジュールの公開定義
+│  │  ├─ yt_dlp.rs         # yt-dlp のアップデート処理
+│  │  └─ app.rs            # GitHub Releases を用いたアプリ本体の更新確認・MSI 起動
+│  └─ ui/
+│     ├─ mod.rs            # DownloaderApp の状態管理、キー入力・フォーカス・イベント処理
+│     ├─ screen.rs         # Render 実装・各画面カード/モーダルのレイアウト
+│     └─ components.rs     # 共通 UI コンポーネント（ボタン、ラベル、トグルスイッチ等）
+├─ app.rc                  # Windows リソーススクリプト
+├─ build.rs                # Windows アイコン埋め込み用ビルドスクリプト
+├─ Cargo.toml              # 依存関係・パッケージ定義
+└─ Cargo.lock
+```
+
+---
+
+## 3. コーディング規約
+
+### フォーマット・スタイル
+- **フォーマッタ**: 標準の `rustfmt`（リポジトリ独自の `rustfmt.toml` はなし）に準拠する。
+- **インデント・改行**: `cargo fmt` の出力を正とする。
+
+### 命名規則
+- **型・Struct・Enum**: `PascalCase`（例: `DownloaderApp`, `InputField`, `LastDownloadOutput`）
+- **関数・メソッド・変数・モジュール**: `snake_case`（例: `start_download_process`, `parse_playlist_item`）
+- **定数**: `SCREAMING_SNAKE_CASE`（例: `MAX_INPUT_HISTORY`, `QUALITY_OPTIONS`）
+
+### 型定義・設計方針
+- **エラーハンドリング**:
+  - 失敗しうる処理は `Result<T, AppError>` を返し、ユーザー向けメッセージは自然な日本語で定義する（[src/error.rs](file:///D:/dev/SagamiDLP/src/error.rs)）。
+  - UI スレッドでの回復不能でないエラーはパニックさせず、ステータスバーやエラーカードに表示する。
+- **引数の数**:
+  - `clippy::too_many_arguments`（上限 7 個）に抵触しないよう、関連するパラメータは `DownloadRequest` や `DownloadTarget` のような構造体にまとめる。
+- **UI とロジックの分離**:
+  - 状態変更・イベント処理・入力制御は [src/ui/mod.rs](file:///D:/dev/SagamiDLP/src/ui/mod.rs)、レイアウト描画は [src/ui/screen.rs](file:///D:/dev/SagamiDLP/src/ui/screen.rs)、汎用部品は [src/ui/components.rs](file:///D:/dev/SagamiDLP/src/ui/components.rs) に配置する。
+  - 各テキスト入力欄はそれぞれ専用の `FocusHandle` を持ち、1 つの `FocusHandle` を複数要素で使い回さない。
+- **非同期・スレッド処理**:
+  - `yt-dlp` の実行や一覧取得などの重い I/O 処理は別スレッドで実行し、`std::sync::mpsc` チャネル経由で UI へイベントを通知する。
+- **`unsafe` コード**:
+  - 原則使用しない。Win32 API 呼び出し等でやむを得ず使用する場合は、`// SAFETY: ...` コメントで安全性の根拠を明記する。
+- **テストの移植性**:
+  - CI (`windows-latest` / 英語ロケール CP1252) とローカル開発環境（日本語環境 CP932 等）のどちらでも同じように成功するよう、ロケールや ANSI コードページ固有の文字に依存するアサーションを書かない。
+
+---
+
+## 4. ビルド・テスト・リンターの実行コマンド
+
+CI（[.github/workflows/ci.yml](file:///D:/dev/SagamiDLP/.github/workflows/ci.yml)）で実行される標準コマンドは以下の通りです。
+
+```powershell
+# フォーマットチェック（整形する場合は cargo fmt）
+cargo fmt --check
+
+# リンター（警告はすべてエラー扱い）
+cargo clippy -- -D warnings
+# テストコードも含めて厳格にチェックする場合
+cargo clippy --all-targets -- -D warnings
+
+# ユニットテストの実行
+cargo test
+
+# デバッグ / リリースビルドと実行
+cargo build --release
+cargo run --release
+```
+
+> **Windows 環境での補足**:
+> シェル上で `link.exe not found` が発生する場合は、Visual Studio 2022 (Build Tools) の `vcvars64.bat` を読み込んだ環境で上記コマンドを実行してください。
+
+---
+
+## 5. コード変更時の必須ルール
+
+1. **変更後の検証を必須とする**:
+   - Rust コードを変更した後は、必ず以下の順序でコマンドを実行し、エラーや警告がないことを確認すること。
+     1. `cargo fmt --check`（差分があれば `cargo fmt` で整形）
+     2. `cargo clippy --all-targets -- -D warnings`（最低でも `cargo clippy -- -D warnings`）
+     3. `cargo test`
+2. **ユニットテストの追加**:
+   - 引数組み立て、出力パース、文字列整形、状態履歴ロジックなどを追加・変更した場合は、UI ウィンドウを起動せずに検証可能な純粋関数・構造体として切り出し、各モジュールの `#[cfg(test)] mod tests` にテストを追加すること。
+3. **既存機能の回帰防止**:
+   - CI と同じ条件（`-D warnings` や英語環境でのテスト実行）を常に意識して実装すること。
+   - ユーザーに表示する文言（エラーメッセージ、ステータス表示、ボタンラベル等）は、既存の日本語表現とトーンを統一すること。
