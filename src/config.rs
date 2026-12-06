@@ -104,73 +104,6 @@ impl AudioQuality {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum AudioLanguage {
-    #[default]
-    Auto,
-    Japanese,
-    English,
-    Korean,
-    Chinese,
-    French,
-    Spanish,
-    German,
-}
-
-impl AudioLanguage {
-    pub const LABELS: [&'static str; 8] = [
-        "自動",
-        "日本語",
-        "英語",
-        "韓国語",
-        "中国語",
-        "仏語",
-        "西語",
-        "独語",
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "自動",
-            Self::Japanese => "日本語",
-            Self::English => "英語",
-            Self::Korean => "韓国語",
-            Self::Chinese => "中国語",
-            Self::French => "仏語",
-            Self::Spanish => "西語",
-            Self::German => "独語",
-        }
-    }
-
-    pub fn from_label(label: &str) -> Option<Self> {
-        match label {
-            "自動" => Some(Self::Auto),
-            "日本語" => Some(Self::Japanese),
-            "英語" => Some(Self::English),
-            "韓国語" => Some(Self::Korean),
-            "中国語" => Some(Self::Chinese),
-            "仏語" => Some(Self::French),
-            "西語" => Some(Self::Spanish),
-            "独語" => Some(Self::German),
-            _ => None,
-        }
-    }
-
-    pub fn language_code(self) -> Option<&'static str> {
-        match self {
-            Self::Auto => None,
-            Self::Japanese => Some("ja"),
-            Self::English => Some("en"),
-            Self::Korean => Some("ko"),
-            Self::Chinese => Some("zh"),
-            Self::French => Some("fr"),
-            Self::Spanish => Some("es"),
-            Self::German => Some("de"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 pub enum FilenameTemplate {
     #[default]
     Title,
@@ -239,7 +172,7 @@ pub struct AppConfig {
     pub video_fps: String,
     pub output_format: OutputFormat,
     pub audio_quality: AudioQuality,
-    pub audio_language: AudioLanguage,
+    pub audio_language: String,
     pub filename_template: FilenameTemplate,
     pub trim_enabled: bool,
     pub trim_start: String,
@@ -262,7 +195,7 @@ impl Default for AppConfig {
             video_fps: "60 fps".to_owned(),
             output_format: OutputFormat::Mp4,
             audio_quality: AudioQuality::default(),
-            audio_language: AudioLanguage::default(),
+            audio_language: String::new(),
             filename_template: FilenameTemplate::Title,
             trim_enabled: false,
             trim_start: "0:00".to_owned(),
@@ -310,9 +243,7 @@ fn config_path() -> Result<PathBuf, AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AppConfig, AudioLanguage, AudioQuality, FilenameTemplate, HistoryEntry, OutputFormat,
-    };
+    use super::{AppConfig, AudioQuality, FilenameTemplate, HistoryEntry, OutputFormat};
     use std::path::PathBuf;
 
     #[test]
@@ -324,7 +255,7 @@ mod tests {
             create_collection_folder: false,
             output_format: OutputFormat::Mp3,
             audio_quality: AudioQuality::Kbps192,
-            audio_language: AudioLanguage::English,
+            audio_language: "en".to_owned(),
             filename_template: FilenameTemplate::ChannelTitle,
             history: vec![HistoryEntry {
                 path: PathBuf::from("clip.mp3"),
@@ -341,7 +272,7 @@ mod tests {
         assert!(!parsed.create_collection_folder);
         assert_eq!(parsed.output_format, OutputFormat::Mp3);
         assert_eq!(parsed.audio_quality, AudioQuality::Kbps192);
-        assert_eq!(parsed.audio_language, AudioLanguage::English);
+        assert_eq!(parsed.audio_language, "en");
         assert_eq!(parsed.filename_template, FilenameTemplate::ChannelTitle);
         assert_eq!(parsed.history.len(), 1);
     }
@@ -355,7 +286,7 @@ mod tests {
         assert!(!parsed.trim_enabled);
         assert_eq!(parsed.filename_template, FilenameTemplate::Title);
         assert_eq!(parsed.audio_quality, AudioQuality::Kbps320);
-        assert_eq!(parsed.audio_language, AudioLanguage::Auto);
+        assert!(parsed.audio_language.is_empty());
         assert!(parsed.create_collection_folder);
         assert!(parsed.history.is_empty());
     }
@@ -374,12 +305,7 @@ mod tests {
                 Some(label)
             );
         }
-        for label in AudioLanguage::LABELS {
-            assert_eq!(
-                AudioLanguage::from_label(label).map(AudioLanguage::label),
-                Some(label)
-            );
-        }
+
         for label in FilenameTemplate::LABELS {
             assert_eq!(
                 FilenameTemplate::from_label(label).map(FilenameTemplate::label),

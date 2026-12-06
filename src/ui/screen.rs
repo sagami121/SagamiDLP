@@ -239,6 +239,21 @@ impl DownloaderApp {
         let validation = self.validate();
         let can_start = validation.is_ok();
         let audio = self.output_format.is_audio();
+        let audio_language_label = self
+            .audio_languages
+            .iter()
+            .filter(|language| {
+                language.code.is_empty() || self.audio_languages_url == self.url.trim()
+            })
+            .find(|language| language.code == self.audio_language)
+            .map(|language| language.label.clone())
+            .unwrap_or_else(|| {
+                if self.audio_language.is_empty() {
+                    "自動".to_owned()
+                } else {
+                    format!("{}（未検出）", self.audio_language)
+                }
+            });
         let url = self.url.trim();
         let url_invalid = !url.is_empty() && !downloader::has_http_scheme(url);
         let trim_error = self.trim_error();
@@ -444,7 +459,7 @@ impl DownloaderApp {
                                         self.output_format.label(),
                                         self.video_quality,
                                         self.video_fps,
-                                        self.audio_language.label(),
+                                        audio_language_label,
                                         self.filename_template.label()
                                     ))),
                             )
@@ -549,25 +564,7 @@ impl DownloaderApp {
                                                         MUTED,
                                                     )),
                                             ))
-                                            .child(captioned(
-                                                "音声言語",
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(self.segmented(
-                                                        "audio-language",
-                                                        &AudioLanguage::LABELS,
-                                                        self.audio_language.label(),
-                                                        true,
-                                                        Self::set_audio_language,
-                                                        cx,
-                                                    ))
-                                                    .child(hint(
-                                                        "指定した言語がない場合は、利用可能な音声に切り替えます",
-                                                        MUTED,
-                                                    )),
-                                            ))
+                                            .child(captioned("音声言語", self.audio_language_picker(cx)))
                                             .child(captioned(
                                                 "ファイル名",
                                                 div()
@@ -591,7 +588,7 @@ impl DownloaderApp {
                                     )
                                     .with_animation(anim_id, animation, move |this, delta| {
                                         let progress = if opening { delta } else { 1.0 - delta };
-                                        this.max_h(px(470.0 * progress))
+                                        this.max_h(px(640.0 * progress))
                                             .pt(px(4.0 * progress))
                                             .mt(px(-12.0 * (1.0 - progress)))
                                             .opacity((progress * 1.4).min(1.0))
@@ -616,6 +613,115 @@ impl DownloaderApp {
                         this.child(self.error_card(detail, cx))
                     }),
             )
+    }
+
+    fn audio_language_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_label = self
+            .audio_languages
+            .iter()
+            .filter(|language| {
+                language.code.is_empty() || self.audio_languages_url == self.url.trim()
+            })
+            .find(|language| language.code == self.audio_language)
+            .map(|language| language.label.clone())
+            .unwrap_or_else(|| {
+                if self.audio_language.is_empty() {
+                    "自動".to_owned()
+                } else {
+                    format!("{}（未検出）", self.audio_language)
+                }
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("audio-language-current")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .h(px(42.0))
+                            .px_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(FIELD))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(HOVER)))
+                            .on_click(cx.listener(Self::toggle_audio_language_picker))
+                            .child(div().text_sm().child(selected_label))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("選択 ▾")),
+                    )
+                    .child(
+                        secondary_button(
+                            "fetch-audio-languages",
+                            if self.fetching_audio_languages {
+                                "候補取得中..."
+                            } else {
+                                "候補を取得（-F）"
+                            },
+                        )
+                        .on_click(cx.listener(Self::fetch_audio_languages)),
+                    ),
+            )
+            .when(self.audio_language_picker_open, |this| {
+                this.child(
+                    div()
+                        .id("audio-language-options")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(180.0))
+                        .overflow_y_scroll()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(FIELD))
+                        .children(
+                            self.audio_languages
+                                .iter()
+                                .filter(|language| {
+                                    language.code.is_empty()
+                                        || self.audio_languages_url == self.url.trim()
+                                })
+                                .map(|language| {
+                                    let code = language.code.clone();
+                                    let label = language.label.clone();
+                                    let selected = code == self.audio_language;
+                                    div()
+                                        .id(SharedString::from(format!("audio-language-{code}")))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(34.0))
+                                        .px_3()
+                                        .when(selected, |this| {
+                                            this.bg(rgb(BLUE)).text_color(rgb(0xFFFFFF))
+                                        })
+                                        .when(!selected, |this| {
+                                            this.text_color(rgb(MUTED))
+                                                .hover(|style| style.bg(rgb(HOVER)))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.set_audio_language(code.clone(), cx);
+                                            },
+                                        ))
+                                        .child(label)
+                                }),
+                        ),
+                )
+            })
+            .child(hint(
+                "候補は yt-dlp -F の音声形式から取得します。検出されない場合は自動選択になります。",
+                MUTED,
+            ))
     }
 
     fn segmented(

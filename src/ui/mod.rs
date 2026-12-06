@@ -3,12 +3,10 @@ use gpui::{
     px, rgb,
 };
 use sagami_youtube_downloader::{
-    config::{
-        AppConfig, AudioLanguage, AudioQuality, FilenameTemplate, HistoryEntry, OutputFormat,
-    },
+    config::{AppConfig, AudioQuality, FilenameTemplate, HistoryEntry, OutputFormat},
     downloader::{
-        self, DownloadEvent, DownloadRequest, PlaylistProgress, PlaylistSelection, ProgressInfo,
-        RunningDownload,
+        self, AudioLanguageOption, DownloadEvent, DownloadRequest, PlaylistProgress,
+        PlaylistSelection, ProgressInfo, RunningDownload,
     },
     error::AppError,
     playlist::{self, PlaylistInfo},
@@ -87,7 +85,11 @@ pub struct DownloaderApp {
     video_fps: String,
     output_format: OutputFormat,
     audio_quality: AudioQuality,
-    audio_language: AudioLanguage,
+    audio_language: String,
+    audio_languages: Vec<AudioLanguageOption>,
+    audio_languages_url: String,
+    audio_language_picker_open: bool,
+    fetching_audio_languages: bool,
     filename_template: FilenameTemplate,
     advanced_settings_open: bool,
     advanced_settings_closing: bool,
@@ -120,6 +122,7 @@ pub struct DownloaderApp {
 impl DownloaderApp {
     pub fn new(cx: &mut Context<Self>, config: AppConfig) -> Self {
         let binaries_ready = downloader::binaries_ready();
+        let audio_language = normalize_saved_audio_language(&config.audio_language);
         Self {
             input_focus_handles: InputFocusHandles::new(cx),
             input_histories: InputHistories::default(),
@@ -133,7 +136,14 @@ impl DownloaderApp {
             video_fps: config.video_fps.clone(),
             output_format: config.output_format,
             audio_quality: config.audio_quality,
-            audio_language: config.audio_language,
+            audio_language,
+            audio_languages: vec![AudioLanguageOption {
+                code: String::new(),
+                label: "自動".to_owned(),
+            }],
+            audio_languages_url: String::new(),
+            audio_language_picker_open: false,
+            fetching_audio_languages: false,
             filename_template: config.filename_template,
             advanced_settings_open: false,
             advanced_settings_closing: false,
@@ -691,12 +701,103 @@ impl DownloaderApp {
         }
     }
 
-    fn set_audio_language(&mut self, label: &'static str, cx: &mut Context<Self>) {
-        if let Some(language) = AudioLanguage::from_label(label) {
-            self.audio_language = language;
-            self.persist_settings();
-            cx.notify();
+    fn set_audio_language(&mut self, code: String, cx: &mut Context<Self>) {
+        self.audio_language = code;
+        self.audio_language_picker_open = false;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn toggle_audio_language_picker(
+        &mut self,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.audio_language_picker_open = !self.audio_language_picker_open;
+        cx.notify();
+    }
+
+    fn fetch_audio_languages(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.fetching_audio_languages {
+            return;
         }
+        let url = self.url.trim().to_owned();
+        if !downloader::has_http_scheme(&url) {
+            self.set_error("音声言語を取得する動画URLを入力してください", cx);
+            return;
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        if let Err(error) = downloader::fetch_audio_languages(&url, sender) {
+            self.set_error(&error.to_string(), cx);
+            return;
+        }
+        self.fetching_audio_languages = true;
+        self.status = "音声言語を取得中（yt-dlp -F）...".to_owned();
+        self.status_is_error = false;
+        self.error_detail = None;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = loop {
+                match receiver.try_recv() {
+                    Ok(result) => break Some(result),
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(TryRecvError::Disconnected) => break None,
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.fetching_audio_languages = false;
+                if this.url.trim() != url {
+                    this.status = "URLが変更されたため、取得した音声言語を破棄しました".to_owned();
+                    this.status_is_error = false;
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Some(Ok(mut languages)) => {
+                        let count = languages.len();
+                        languages.insert(
+                            0,
+                            AudioLanguageOption {
+                                code: String::new(),
+                                label: "自動".to_owned(),
+                            },
+                        );
+                        this.audio_languages = languages;
+                        this.audio_languages_url = url;
+                        this.audio_language_picker_open = true;
+                        this.status = if count == 0 {
+                            "音声言語を検出できませんでした（候補から自動を選択してください）"
+                                .to_owned()
+                        } else {
+                            format!("{count} 件の音声言語を検出しました")
+                        };
+                        this.status_is_error = false;
+                        cx.notify();
+                    }
+                    Some(Err(error)) => {
+                        let message = error.to_string();
+                        this.status = message.lines().next().unwrap_or_default().to_owned();
+                        this.status_is_error = true;
+                        this.error_detail = Some(message);
+                        cx.notify();
+                    }
+                    None => this.set_error("音声言語の取得が予期せず終了しました", cx),
+                }
+            });
+        });
+        task.detach();
     }
 
     fn set_filename_template(&mut self, label: &'static str, cx: &mut Context<Self>) {
@@ -764,6 +865,9 @@ impl DownloaderApp {
         }
         if self.fetching_playlist {
             return Err("動画一覧を取得中です".to_owned());
+        }
+        if self.fetching_audio_languages {
+            return Err("音声言語を取得中です".to_owned());
         }
         Ok(trim)
     }
@@ -892,7 +996,7 @@ impl DownloaderApp {
                 fps: fps_value(&self.video_fps),
                 output_format: self.output_format,
                 audio_quality: self.audio_quality,
-                audio_language: self.audio_language,
+                audio_language: &self.audio_language,
                 filename_template: self.filename_template,
                 trim: target.trim,
                 playlist: target.playlist,
@@ -1531,7 +1635,7 @@ impl DownloaderApp {
         self.config.video_fps = self.video_fps.clone();
         self.config.output_format = self.output_format;
         self.config.audio_quality = self.audio_quality;
-        self.config.audio_language = self.audio_language;
+        self.config.audio_language = self.audio_language.clone();
         self.config.filename_template = self.filename_template;
         self.config.trim_enabled = self.trimming_enabled;
         self.config.create_collection_folder = self.create_collection_folder;
@@ -1550,6 +1654,20 @@ struct DownloadTarget<'a> {
     playlist: PlaylistSelection<'a>,
     playlist_total: Option<usize>,
     trim: Option<(&'a str, &'a str)>,
+}
+
+fn normalize_saved_audio_language(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => String::new(),
+        "japanese" => "ja".to_owned(),
+        "english" => "en".to_owned(),
+        "korean" => "ko".to_owned(),
+        "chinese" => "zh".to_owned(),
+        "french" => "fr".to_owned(),
+        "spanish" => "es".to_owned(),
+        "german" => "de".to_owned(),
+        _ => value.trim().to_ascii_lowercase(),
+    }
 }
 
 fn fps_value(value: &str) -> &str {
@@ -1634,9 +1752,17 @@ fn open_in_file_manager(path: &Path, select: bool) -> std::io::Result<std::proce
 mod tests {
     use super::{
         InputHistory, InputSnapshot, MAX_INPUT_HISTORY, PlaylistProgress, format_elapsed,
-        format_playlist_progress,
+        format_playlist_progress, normalize_saved_audio_language,
     };
     use std::time::Duration;
+
+    #[test]
+    fn migrates_previous_fixed_audio_language_settings() {
+        assert_eq!(normalize_saved_audio_language("japanese"), "ja");
+        assert_eq!(normalize_saved_audio_language("english"), "en");
+        assert_eq!(normalize_saved_audio_language("auto"), "");
+        assert_eq!(normalize_saved_audio_language("ak"), "ak");
+    }
 
     #[test]
     fn undo_and_redo_restore_text_and_cursor() {

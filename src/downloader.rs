@@ -1,5 +1,5 @@
 use crate::{
-    config::{AudioLanguage, AudioQuality, FilenameTemplate, OutputFormat},
+    config::{AudioQuality, FilenameTemplate, OutputFormat},
     error::AppError,
 };
 use std::{
@@ -41,6 +41,12 @@ pub struct ProgressInfo {
     pub speed: String,
     pub eta: String,
     pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioLanguageOption {
+    pub code: String,
+    pub label: String,
 }
 
 pub struct RunningDownload {
@@ -95,6 +101,53 @@ pub fn binaries_ready() -> bool {
     find_binary("yt-dlp").is_some() && find_binary("ffmpeg").is_some()
 }
 
+pub fn fetch_audio_languages(
+    url: &str,
+    events: Sender<Result<Vec<AudioLanguageOption>, AppError>>,
+) -> Result<(), AppError> {
+    let yt_dlp = find_binary("yt-dlp").ok_or(AppError::MissingBinary("yt-dlp.exe"))?;
+    let url = url.to_owned();
+    let mut command = Command::new(yt_dlp);
+    command
+        .args(["--no-warnings", "--no-colors", "--encoding", "utf-8", "-F"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1");
+    for (runtime, path) in detect_js_runtimes() {
+        command.args(["--js-runtimes", &format!("{runtime}:{}", path.display())]);
+    }
+    command.arg(&url);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+
+    let child = command.spawn().map_err(AppError::SpawnDownloader)?;
+    thread::spawn(move || {
+        let result = match child.wait_with_output() {
+            Ok(output) => {
+                let stdout = decode_process_output(&output.stdout);
+                let stderr = decode_process_output(&output.stderr);
+                if output.status.success() {
+                    Ok(parse_audio_languages(&format!("{stdout}\n{stderr}")))
+                } else {
+                    Err(AppError::DownloadFailed {
+                        code: output.status.code(),
+                        output: [stdout.trim(), stderr.trim()]
+                            .into_iter()
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    })
+                }
+            }
+            Err(error) => Err(AppError::WaitForDownloader(error)),
+        };
+        let _ = events.send(result);
+    });
+
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaylistSelection<'a> {
     None,
@@ -109,7 +162,7 @@ pub struct DownloadRequest<'a> {
     pub fps: &'a str,
     pub output_format: OutputFormat,
     pub audio_quality: AudioQuality,
-    pub audio_language: AudioLanguage,
+    pub audio_language: &'a str,
     pub filename_template: FilenameTemplate,
     pub trim: Option<(&'a str, &'a str)>,
     pub playlist: PlaylistSelection<'a>,
@@ -535,6 +588,153 @@ pub fn has_http_scheme(url: &str) -> bool {
     scheme.starts_with("https://") || scheme.starts_with("http://")
 }
 
+fn normalize_language_code(code: &str) -> Option<&str> {
+    let code = match code.trim().to_ascii_lowercase().as_str() {
+        "auto" => return None,
+        "japanese" => "ja",
+        "english" => "en",
+        "korean" => "ko",
+        "chinese" => "zh",
+        "french" => "fr",
+        "spanish" => "es",
+        "german" => "de",
+        _ => code.trim(),
+    };
+    let mut parts = code.split('-');
+    let primary = parts.next()?;
+    (2..=3)
+        .contains(&primary.len())
+        .then_some(())
+        .filter(|_| primary.bytes().all(|byte| byte.is_ascii_alphabetic()))?;
+    if parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())) {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+fn parse_audio_languages(output: &str) -> Vec<AudioLanguageOption> {
+    let mut languages: Vec<AudioLanguageOption> = Vec::new();
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        let is_audio_format = lower.contains("audio only")
+            || [
+                "mp4a", "opus", "vorbis", "aac", "flac", "alac", "ac-3", "eac3", "pcm_",
+            ]
+            .iter()
+            .any(|codec| lower.contains(codec));
+        if !is_audio_format {
+            continue;
+        }
+
+        let mut remaining = line;
+        while let Some((_, after_open)) = remaining.split_once('[') {
+            let Some((tag, after_close)) = after_open.split_once(']') else {
+                break;
+            };
+            remaining = after_close;
+            let primary = tag.split('-').next().unwrap_or_default();
+            if !(2..=3).contains(&primary.len())
+                || !primary.bytes().all(|byte| byte.is_ascii_alphabetic())
+            {
+                continue;
+            }
+            let code = primary.to_ascii_lowercase();
+            if languages.iter().any(|language| language.code == code) {
+                continue;
+            }
+            languages.push(AudioLanguageOption {
+                label: language_name_ja(&code),
+                code,
+            });
+        }
+    }
+    languages.sort_by(|left, right| left.label.cmp(&right.label));
+    languages
+}
+
+fn language_name_ja(code: &str) -> String {
+    let name = match code {
+        "ak" => "アカン語",
+        "af" => "アフリカーンス語",
+        "am" => "アムハラ語",
+        "ar" => "アラビア語",
+        "az" => "アゼルバイジャン語",
+        "be" => "ベラルーシ語",
+        "bg" => "ブルガリア語",
+        "bn" => "ベンガル語",
+        "ca" => "カタルーニャ語",
+        "cs" => "チェコ語",
+        "da" => "デンマーク語",
+        "de" => "ドイツ語",
+        "el" => "ギリシャ語",
+        "en" => "英語",
+        "es" => "スペイン語",
+        "et" => "エストニア語",
+        "fa" => "ペルシア語",
+        "fi" => "フィンランド語",
+        "fr" => "フランス語",
+        "gu" => "グジャラート語",
+        "ha" => "ハウサ語",
+        "he" => "ヘブライ語",
+        "hi" => "ヒンディー語",
+        "hr" => "クロアチア語",
+        "hu" => "ハンガリー語",
+        "id" => "インドネシア語",
+        "ig" => "イボ語",
+        "is" => "アイスランド語",
+        "it" => "イタリア語",
+        "ja" => "日本語",
+        "jv" => "ジャワ語",
+        "ka" => "ジョージア語",
+        "kk" => "カザフ語",
+        "km" => "クメール語",
+        "kn" => "カンナダ語",
+        "ko" => "韓国語",
+        "lo" => "ラオ語",
+        "lt" => "リトアニア語",
+        "lv" => "ラトビア語",
+        "mi" => "マオリ語",
+        "mk" => "マケドニア語",
+        "ml" => "マラヤーラム語",
+        "mn" => "モンゴル語",
+        "mr" => "マラーティー語",
+        "ms" => "マレー語",
+        "my" => "ビルマ語",
+        "ne" => "ネパール語",
+        "nl" => "オランダ語",
+        "no" | "nb" | "nn" => "ノルウェー語",
+        "pa" => "パンジャーブ語",
+        "pl" => "ポーランド語",
+        "ps" => "パシュトー語",
+        "pt" => "ポルトガル語",
+        "ro" => "ルーマニア語",
+        "ru" => "ロシア語",
+        "si" => "シンハラ語",
+        "sk" => "スロバキア語",
+        "sl" => "スロベニア語",
+        "so" => "ソマリ語",
+        "sq" => "アルバニア語",
+        "sr" => "セルビア語",
+        "sv" => "スウェーデン語",
+        "sw" => "スワヒリ語",
+        "ta" => "タミル語",
+        "te" => "テルグ語",
+        "th" => "タイ語",
+        "tl" => "タガログ語",
+        "tr" => "トルコ語",
+        "uk" => "ウクライナ語",
+        "ur" => "ウルドゥー語",
+        "uz" => "ウズベク語",
+        "vi" => "ベトナム語",
+        "yo" => "ヨルバ語",
+        "zh" => "中国語",
+        "zu" => "ズールー語",
+        _ => return format!("{code}（言語コード）"),
+    };
+    name.to_owned()
+}
+
 fn build_args(ffmpeg: Option<&Path>, request: &DownloadRequest<'_>) -> Vec<String> {
     let js_runtimes = detect_js_runtimes();
     build_args_with_js_runtimes(ffmpeg, &js_runtimes, request)
@@ -582,7 +782,7 @@ fn build_args_with_js_runtimes(
     }
 
     if request.output_format.is_audio() {
-        let audio_selector = match request.audio_language.language_code() {
+        let audio_selector = match normalize_language_code(request.audio_language) {
             Some(language) => format!("ba[language^={language}]/ba/b"),
             None => "ba/b".to_owned(),
         };
@@ -612,7 +812,7 @@ fn build_args_with_js_runtimes(
         if request.fps != "Any" && request.fps.parse::<u32>().is_ok() {
             video_selector.push_str(&format!("[fps<={}]", request.fps));
         }
-        let format_selector = match request.audio_language.language_code() {
+        let format_selector = match normalize_language_code(request.audio_language) {
             Some(language) => {
                 let language_video_selector = video_selector.replacen("bv*", "bv", 1);
                 format!(
@@ -774,11 +974,11 @@ use std::os::windows::process::CommandExt;
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioLanguage, AudioQuality, DownloadRequest, FilenameTemplate, OutputFormat,
+        AudioLanguageOption, AudioQuality, DownloadRequest, FilenameTemplate, OutputFormat,
         PlaylistProgress, PlaylistSelection, build_args, build_args_with_js_runtimes,
         decode_process_output, find_new_output, has_http_scheme, is_media_file,
-        needs_js_runtime_hint, parse_output_path, parse_playlist_item, parse_progress_info,
-        parse_time,
+        needs_js_runtime_hint, parse_audio_languages, parse_output_path, parse_playlist_item,
+        parse_progress_info, parse_time,
     };
     use std::{
         collections::HashSet,
@@ -849,7 +1049,7 @@ mod tests {
                 fps: "Any",
                 output_format: OutputFormat::Mp4,
                 audio_quality: AudioQuality::default(),
-                audio_language: AudioLanguage::Auto,
+                audio_language: "",
                 filename_template: FilenameTemplate::default(),
                 trim: None,
                 playlist: PlaylistSelection::None,
@@ -902,7 +1102,7 @@ mod tests {
                 fps: "60",
                 output_format: OutputFormat::Mp4,
                 audio_quality: AudioQuality::default(),
-                audio_language: AudioLanguage::Auto,
+                audio_language: "",
                 filename_template: FilenameTemplate::DateTitle,
                 trim: Some(("0:10", "0:30")),
                 playlist: PlaylistSelection::None,
@@ -952,7 +1152,7 @@ mod tests {
                     fps: "60",
                     output_format: format,
                     audio_quality: AudioQuality::Kbps256,
-                    audio_language: AudioLanguage::Auto,
+                    audio_language: "",
                     filename_template: FilenameTemplate::default(),
                     trim: None,
                     playlist: PlaylistSelection::None,
@@ -978,6 +1178,31 @@ mod tests {
     }
 
     #[test]
+    fn parses_audio_languages_from_format_list() {
+        let output = "\
+ID EXT RESOLUTION FPS CH | FILESIZE TBR PROTO | VCODEC VBR ACODEC ABR ASR MORE INFO\n\
+140 m4a audio only | 120MiB 129k https | audio only mp4a.40.2 129k 44k [en-US] medium\n\
+251 webm audio only | 100MiB 110k https | audio only opus 110k 48k [ak] medium\
+251-drc webm audio only | 110MiB 120k https | audio only opus 120k 48k [ak] medium, DRC\n\
+137 mp4 1080p | 1GiB https | avc1.640028 video only [fr]\n";
+        let languages = parse_audio_languages(output);
+
+        assert_eq!(
+            languages,
+            vec![
+                AudioLanguageOption {
+                    code: "ak".to_owned(),
+                    label: "アカン語".to_owned(),
+                },
+                AudioLanguageOption {
+                    code: "en".to_owned(),
+                    label: "英語".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn prefers_requested_audio_language_and_keeps_a_fallback() {
         for output_format in [OutputFormat::Mp4, OutputFormat::Mp3] {
             let args = build_args(
@@ -989,7 +1214,7 @@ mod tests {
                     fps: "Any",
                     output_format,
                     audio_quality: AudioQuality::default(),
-                    audio_language: AudioLanguage::Japanese,
+                    audio_language: "ak",
                     filename_template: FilenameTemplate::default(),
                     trim: None,
                     playlist: PlaylistSelection::None,
@@ -1001,7 +1226,7 @@ mod tests {
                 .map(|pair| pair[1].as_str())
                 .expect("format selector should be present");
 
-            assert!(selector.contains("ba[language^=ja]"));
+            assert!(selector.contains("ba[language^=ak]"));
             if output_format.is_audio() {
                 assert!(selector.ends_with("/ba/b"));
             } else {
