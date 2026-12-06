@@ -35,6 +35,9 @@ impl Render for DownloaderApp {
             .when(self.playlist_dialog.is_some(), |this| {
                 this.child(self.playlist_selection_modal(cx))
             })
+            .when(self.error_detail_open, |this| {
+                this.child(self.error_detail_modal(cx))
+            })
     }
 }
 
@@ -791,12 +794,104 @@ impl DownloaderApp {
                     .child(detail),
             )
             .child(
-                secondary_button("dismiss-error", "閉じる")
-                    .h(px(36.0))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.error_detail = None;
-                        cx.notify();
-                    })),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        secondary_button("error-detail-open", "詳細を見る")
+                            .h(px(36.0))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.error_detail_open = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        secondary_button("copy-error", "ログをコピー")
+                            .h(px(36.0))
+                            .on_click(cx.listener(Self::copy_error_log)),
+                    )
+                    .child(
+                        secondary_button("dismiss-error", "閉じる")
+                            .h(px(36.0))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.error_detail = None;
+                                this.error_detail_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn error_detail_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let detail = self.error_detail.clone().unwrap_or_default();
+        div()
+            .id("error-detail-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x000000B8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .id("error-detail-dialog")
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .w(px(720.0))
+                    .max_h(px(680.0))
+                    .p_6()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(RED_BORDER))
+                    .bg(rgb(CARD))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_base().text_color(rgb(RED)).child("エラーの詳細"))
+                            .child(
+                                secondary_button("error-detail-close-top", "閉じる")
+                                    .h(px(32.0))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.error_detail_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("error-detail-text")
+                            .max_h(px(520.0))
+                            .overflow_y_scroll()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(FIELD))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                secondary_button("error-detail-copy", "ログをコピー")
+                                    .h(px(36.0))
+                                    .on_click(cx.listener(Self::copy_error_log)),
+                            )
+                            .child(
+                                secondary_button("error-detail-close", "閉じる")
+                                    .h(px(36.0))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.error_detail_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             )
     }
 
@@ -1045,6 +1140,11 @@ impl DownloaderApp {
                                             .on_click(
                                                 cx.listener(Self::select_all_playlist_entries),
                                             ),
+                                    )
+                                    .child(
+                                        secondary_button("playlist-invert", "選択反転")
+                                            .h(px(30.0))
+                                            .on_click(cx.listener(Self::invert_playlist_selection)),
                                     )
                                     .child(
                                         secondary_button("playlist-clear-all", "全解除")
