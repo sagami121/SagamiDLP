@@ -2,7 +2,7 @@ use super::components::{
     captioned, hint, secondary_button, section_label, status_dot, toggle_switch,
 };
 use super::*;
-use gpui::{Animation, AnimationExt, SharedString, relative};
+use gpui::{Animation, AnimationExt, FontWeight, SharedString, relative};
 
 type Pick = fn(&mut DownloaderApp, &'static str, &mut Context<DownloaderApp>);
 
@@ -166,7 +166,12 @@ impl DownloaderApp {
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().text_base().child("SagamiDLP"))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("SagamiDLP"),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -259,6 +264,7 @@ impl DownloaderApp {
             .h(px(32.0))
             .border_t_1()
             .border_color(rgb(BORDER))
+            .bg(rgb(CARD))
             .text_xs()
             .text_color(rgb(MUTED))
             .child(
@@ -344,7 +350,7 @@ impl DownloaderApp {
             .gap_5()
             .rounded_xl()
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(PANEL_BORDER))
             .bg(rgb(CARD))
             .p_8()
             .child(
@@ -352,7 +358,12 @@ impl DownloaderApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_xl().child(self.t("動画をダウンロード")))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.t("動画をダウンロード")),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -379,12 +390,11 @@ impl DownloaderApp {
                                 url_invalid,
                                 cx,
                             ))
-                            .child(if self.url.is_empty() {
+                            .when(self.url.is_empty(), |this| {
+                                this.child(
                                 secondary_button("paste-url", self.t("貼り付け"))
-                                    .on_click(cx.listener(Self::paste_url))
-                            } else {
-                                secondary_button("clear-url", self.t("クリア"))
-                                    .on_click(cx.listener(Self::clear_url))
+                                        .on_click(cx.listener(Self::paste_url)),
+                                )
                             }),
                     )
                     .when(url_invalid, |this| {
@@ -1275,15 +1285,20 @@ impl DownloaderApp {
             .w(px(300.0))
             .rounded_xl()
             .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(CARD))
+            .border_color(rgb(PANEL_BORDER))
+            .bg(rgb(HISTORY_CARD))
             .p_5()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_base().child(self.t("最近のダウンロード")))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(self.t("最近のダウンロード")),
+                    )
                     .when(!history.is_empty(), |this| {
                         this.child(
                             div()

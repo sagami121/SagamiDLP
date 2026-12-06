@@ -32,14 +32,16 @@ use input::{InputFocusHandles, InputHistories, InputSnapshot};
 use input::{InputHistory, MAX_INPUT_HISTORY};
 use playlist_dialog::{PlaylistDialogState, PlaylistSortMode, invert_visible_selection};
 
-const BACKGROUND: u32 = 0x090A0D;
-const CARD: u32 = 0x17191F;
-const FIELD: u32 = 0x101217;
-const BORDER: u32 = 0x2A2D35;
-const HOVER: u32 = 0x20232B;
-const TEXT: u32 = 0xF3F4F6;
-const MUTED: u32 = 0x9AA0AD;
-const BLUE: u32 = 0x3478F6;
+const BACKGROUND: u32 = 0x0C1016;
+const CARD: u32 = 0x151B24;
+const HISTORY_CARD: u32 = 0x121821;
+const FIELD: u32 = 0x10161E;
+const BORDER: u32 = 0x252F3B;
+const PANEL_BORDER: u32 = 0x2B3745;
+const HOVER: u32 = 0x202B38;
+const TEXT: u32 = 0xEEF2F7;
+const MUTED: u32 = 0x9AA8B8;
+const BLUE: u32 = 0x4B8DFF;
 const STOP: u32 = 0xDC2626;
 const DISABLED: u32 = 0x23262E;
 const SELECTION: u32 = 0x2B4C8C;
@@ -522,6 +524,17 @@ impl DownloaderApp {
         } else {
             div().child(value.to_owned()).into_any_element()
         };
+        let content = if field == InputField::Url {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(content)
+                .into_any_element()
+        } else {
+            content
+        };
 
         div()
             .id(match field {
@@ -561,6 +574,23 @@ impl DownloaderApp {
                     }))
             })
             .child(content)
+            .when(field == InputField::Url && !value.is_empty(), |this| {
+                this.child(
+                    div()
+                        .id("clear-url")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(24.0))
+                        .rounded_sm()
+                        .text_base()
+                        .text_color(rgb(MUTED))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                        .on_click(cx.listener(Self::clear_url))
+                        .child("×"),
+                )
+            })
     }
 
     // ---------- ボタン操作 ----------

@@ -1,10 +1,11 @@
 use super::{BLUE, BORDER, CARD, HOVER, MUTED};
-use gpui::{Div, SharedString, Stateful, div, prelude::*, px, rgb};
+use gpui::{Div, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb};
 
 pub(super) fn section_label(label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .text_sm()
-        .text_color(rgb(0xD6D8DE))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(0xCDD6E1))
         .child(label.into())
 }
 
