@@ -1,7 +1,8 @@
 use gpui::{
-    ClickEvent, ClipboardItem, Context, KeyDownEvent, PathPromptOptions, Window, div, prelude::*,
-    px, rgb,
+    ClickEvent, ClipboardItem, Context, KeyDownEvent, PathPromptOptions, SharedString, Window, div,
+    prelude::*, px, rgb,
 };
+use sagami_dlp_i18n::{Language, translate};
 use sagami_youtube_downloader::{
     config::{AppConfig, AudioQuality, FilenameTemplate, HistoryEntry, OutputFormat},
     downloader::{
@@ -126,6 +127,16 @@ pub struct DownloaderApp {
 }
 
 impl DownloaderApp {
+    fn t(&self, key: &str) -> String {
+        translate(self.config.language, key).to_owned()
+    }
+
+    fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.config.language = language;
+        self.persist_settings();
+        cx.notify();
+    }
+
     pub fn new(cx: &mut Context<Self>, config: AppConfig) -> Self {
         let binaries_ready = downloader::binaries_ready();
         let audio_language = normalize_saved_audio_language(&config.audio_language);
@@ -473,11 +484,12 @@ impl DownloaderApp {
     fn input_field(
         &self,
         field: InputField,
-        placeholder: &'static str,
+        placeholder: impl Into<SharedString>,
         enabled: bool,
         invalid: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let placeholder = placeholder.into();
         let value = self.field_value(field);
         let active = enabled && self.active_input == Some(field);
         let foreground = if enabled { TEXT } else { 0x727987 };
@@ -499,7 +511,7 @@ impl DownloaderApp {
                 .child(div().w(px(1.5)).h(px(18.0)).bg(rgb(BLUE)))
                 .child(value[cursor..].to_owned())
                 .when(value.is_empty(), |this| {
-                    this.child(div().text_color(rgb(MUTED)).child(placeholder))
+                    this.child(div().text_color(rgb(MUTED)).child(placeholder.clone()))
                 })
                 .into_any_element()
         } else if value.is_empty() {
@@ -587,11 +599,12 @@ impl DownloaderApp {
     }
 
     fn choose_folder(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let language = self.config.language;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("保存先フォルダを選択".into()),
+            prompt: Some(self.t("保存先フォルダを選択").into()),
         });
         self.status = "保存先フォルダを選択してください".to_owned();
         self.status_is_error = false;
@@ -600,8 +613,14 @@ impl DownloaderApp {
             let outcome: Result<Option<PathBuf>, String> = match receiver.await {
                 Ok(Ok(Some(paths))) => Ok(paths.into_iter().next()),
                 Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(format!("フォルダ選択に失敗しました: {error}")),
-                Err(error) => Err(format!("フォルダ選択の応答を取得できません: {error}")),
+                Ok(Err(error)) => Err(format!(
+                    "{}: {error}",
+                    translate(language, "フォルダ選択に失敗しました")
+                )),
+                Err(error) => Err(format!(
+                    "{}: {error}",
+                    translate(language, "フォルダ選択の応答を取得できません")
+                )),
             };
             let update = this.update(cx, |this, cx| {
                 match outcome {
@@ -634,7 +653,7 @@ impl DownloaderApp {
                 self.status_is_error = false;
             }
             Err(error) => {
-                self.status = format!("保存先フォルダを開けません: {error}");
+                self.status = format!("{}: {error}", self.t("保存先フォルダを開けません"));
                 self.status_is_error = true;
             }
         }
@@ -643,7 +662,7 @@ impl DownloaderApp {
 
     fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Err(error) = open_in_file_manager(path, true) {
-            self.status = format!("ファイルの場所を開けません: {error}");
+            self.status = format!("{}: {error}", self.t("ファイルの場所を開けません"));
             self.status_is_error = true;
             cx.notify();
         }
@@ -793,7 +812,8 @@ impl DownloaderApp {
                             "音声言語を検出できませんでした（候補から自動を選択してください）"
                                 .to_owned()
                         } else {
-                            format!("{count} 件の音声言語を検出しました")
+                            this.t("音声言語を検出しました: {count}")
+                                .replace("{count}", &count.to_string())
                         };
                         this.status_is_error = false;
                         cx.notify();
@@ -890,7 +910,8 @@ impl DownloaderApp {
                         this.status = if count == 0 {
                             "字幕候補が見つかりませんでした".to_owned()
                         } else {
-                            format!("{count} 件の字幕言語を検出しました")
+                            this.t("字幕言語を検出しました: {count}")
+                                .replace("{count}", &count.to_string())
                         };
                         this.status_is_error = false;
                         cx.notify();
@@ -928,10 +949,10 @@ impl DownloaderApp {
     fn parse_trim(&self) -> Result<(String, String), String> {
         let start = self.trim_start.trim();
         let end = self.trim_end.trim();
-        let start_seconds =
-            downloader::parse_time(start).map_err(|error| format!("開始時間: {error}"))?;
-        let end_seconds =
-            downloader::parse_time(end).map_err(|error| format!("終了時間: {error}"))?;
+        let start_seconds = downloader::parse_time(start)
+            .map_err(|error| format_time_error(self.config.language, "開始時間", error))?;
+        let end_seconds = downloader::parse_time(end)
+            .map_err(|error| format_time_error(self.config.language, "終了時間", error))?;
         if end_seconds <= start_seconds {
             return Err("終了時間は開始時間より後にしてください".to_owned());
         }
@@ -964,7 +985,7 @@ impl DownloaderApp {
             return Err("保存先フォルダを指定してください".to_owned());
         }
         if !self.binaries_ready {
-            return Err(AppError::MissingBinary("yt-dlp / ffmpeg").to_string());
+            return Err(self.t("yt-dlp / ffmpeg が見つかりません"));
         }
         if self.updating_yt_dlp {
             return Err("yt-dlp を更新中です".to_owned());
@@ -1075,7 +1096,9 @@ impl DownloaderApp {
                         let count = info.entries.len();
                         this.playlist_search.clear();
                         this.playlist_dialog = Some(PlaylistDialogState::new(info));
-                        this.status = format!("{count} 件の動画を検出しました");
+                        this.status = this
+                            .t("動画を検出しました: {count}")
+                            .replace("{count}", &count.to_string());
                         this.status_is_error = false;
                         cx.notify();
                     }
@@ -1793,6 +1816,20 @@ fn fps_value(value: &str) -> &str {
     value.strip_suffix(" fps").unwrap_or(value)
 }
 
+fn format_time_error(language: Language, field: &str, error: AppError) -> String {
+    let (template_key, value) = match error {
+        AppError::InvalidTimeFormat(value) => ("時間の形式が正しくありません: {value}", value),
+        AppError::InvalidTimeValue(value) => ("時間の値が正しくありません: {value}", value),
+        AppError::TimeOverflow(value) => ("時間の値が大きすぎます: {value}", value),
+        other => return format!("{}: {other}", translate(language, field)),
+    };
+    format!(
+        "{}: {}",
+        translate(language, field),
+        translate(language, template_key).replace("{value}", &value)
+    )
+}
+
 pub(super) fn playlist_remaining_count(progress: PlaylistProgress) -> usize {
     if progress.current == 0 {
         progress.total
@@ -1812,6 +1849,47 @@ pub(super) fn format_playlist_progress(progress: PlaylistProgress) -> String {
             "{} / {} 件目・残り {} 件",
             progress.current, progress.total, remaining
         )
+    }
+}
+
+pub(super) fn format_elapsed_for_language(language: Language, duration: Duration) -> String {
+    if language == Language::Japanese {
+        return format_elapsed(duration);
+    }
+
+    let total_secs = duration.as_secs();
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    match language {
+        Language::Japanese => unreachable!(),
+        Language::English => {
+            if hours > 0 {
+                format!("{hours}h {mins}m {secs}s")
+            } else if mins > 0 {
+                format!("{mins}m {secs}s")
+            } else {
+                format!("{secs}s")
+            }
+        }
+        Language::ChineseSimplified => {
+            if hours > 0 {
+                format!("{hours}小时{mins}分{secs}秒")
+            } else if mins > 0 {
+                format!("{mins}分{secs}秒")
+            } else {
+                format!("{secs}秒")
+            }
+        }
+        Language::Korean => {
+            if hours > 0 {
+                format!("{hours}시간 {mins}분 {secs}초")
+            } else if mins > 0 {
+                format!("{mins}분 {secs}초")
+            } else {
+                format!("{secs}초")
+            }
+        }
     }
 }
 
@@ -1870,10 +1948,41 @@ fn open_in_file_manager(path: &Path, select: bool) -> std::io::Result<std::proce
 #[cfg(test)]
 mod tests {
     use super::{
-        InputHistory, InputSnapshot, MAX_INPUT_HISTORY, PlaylistProgress, format_elapsed,
-        format_playlist_progress, normalize_saved_audio_language,
+        AppError, InputHistory, InputSnapshot, MAX_INPUT_HISTORY, PlaylistProgress, format_elapsed,
+        format_elapsed_for_language, format_playlist_progress, format_time_error,
+        normalize_saved_audio_language,
     };
+    use sagami_dlp_i18n::Language;
     use std::time::Duration;
+
+    #[test]
+    fn localized_trim_errors_include_the_invalid_value() {
+        assert_eq!(
+            format_time_error(
+                Language::English,
+                "開始時間",
+                AppError::InvalidTimeFormat("x:y".to_owned()),
+            ),
+            "Start: Invalid time format: x:y"
+        );
+    }
+
+    #[test]
+    fn elapsed_time_uses_the_selected_locale() {
+        let elapsed = Duration::from_secs(65);
+        assert_eq!(
+            format_elapsed_for_language(Language::English, elapsed),
+            "1m 5s"
+        );
+        assert_eq!(
+            format_elapsed_for_language(Language::ChineseSimplified, elapsed),
+            "1分5秒"
+        );
+        assert_eq!(
+            format_elapsed_for_language(Language::Korean, elapsed),
+            "1분 5초"
+        );
+    }
 
     #[test]
     fn migrates_previous_fixed_audio_language_settings() {

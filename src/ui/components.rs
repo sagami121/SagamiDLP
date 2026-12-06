@@ -1,17 +1,23 @@
 use super::{BLUE, BORDER, CARD, HOVER, MUTED};
 use gpui::{Div, SharedString, Stateful, div, prelude::*, px, rgb};
 
-pub(super) fn section_label(label: &'static str) -> impl IntoElement {
-    div().text_sm().text_color(rgb(0xD6D8DE)).child(label)
+pub(super) fn section_label(label: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .text_sm()
+        .text_color(rgb(0xD6D8DE))
+        .child(label.into())
 }
 
 /// 小さな補足ラベル付きでコンテンツを包む。
-pub(super) fn captioned(caption: &'static str, content: impl IntoElement) -> impl IntoElement {
+pub(super) fn captioned(
+    caption: impl Into<SharedString>,
+    content: impl IntoElement,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_xs().text_color(rgb(MUTED)).child(caption))
+        .child(div().text_xs().text_color(rgb(MUTED)).child(caption.into()))
         .child(content)
 }
 

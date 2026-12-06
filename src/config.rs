@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use sagami_dlp_i18n::Language;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::ErrorKind, path::PathBuf};
 
@@ -155,14 +156,18 @@ impl FilenameTemplate {
         }
     }
 
-    pub fn preview(self, ext: &str) -> String {
+    pub fn preview_template(self) -> &'static str {
         match self {
-            Self::Title => format!("例: 動画タイトル.{ext}"),
-            Self::DateTitle => format!("例: [2026-01-01] 動画タイトル.{ext}"),
-            Self::ChannelTitle => format!("例: チャンネル名 - 動画タイトル.{ext}"),
-            Self::PlaylistIndexTitle => format!("例: 01 - 動画タイトル.{ext}"),
-            Self::TitleLanguage => format!("例: 動画タイトル - 日本語.{ext}"),
+            Self::Title => "例: 動画タイトル.{ext}",
+            Self::DateTitle => "例: [2026-01-01] 動画タイトル.{ext}",
+            Self::ChannelTitle => "例: チャンネル名 - 動画タイトル.{ext}",
+            Self::PlaylistIndexTitle => "例: 01 - 動画タイトル.{ext}",
+            Self::TitleLanguage => "例: 動画タイトル - 日本語.{ext}",
         }
+    }
+
+    pub fn preview(self, ext: &str) -> String {
+        self.preview_template().replace("{ext}", ext)
     }
 }
 
@@ -175,6 +180,7 @@ pub struct HistoryEntry {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub language: Language,
     pub download_directory: PathBuf,
     pub video_quality: String,
     pub video_fps: String,
@@ -200,6 +206,7 @@ impl Default for AppConfig {
             .join("Videos");
 
         Self {
+            language: Language::default(),
             download_directory,
             video_quality: "1080p".to_owned(),
             video_fps: "60 fps".to_owned(),
@@ -256,11 +263,13 @@ fn config_path() -> Result<PathBuf, AppError> {
 #[cfg(test)]
 mod tests {
     use super::{AppConfig, AudioQuality, FilenameTemplate, HistoryEntry, OutputFormat};
+    use sagami_dlp_i18n::Language;
     use std::path::PathBuf;
 
     #[test]
     fn toml_round_trip_preserves_user_settings() {
         let settings = AppConfig {
+            language: Language::Korean,
             video_quality: "720p".to_owned(),
             video_fps: "30 fps".to_owned(),
             trim_enabled: true,
@@ -280,6 +289,7 @@ mod tests {
         let serialized = toml::to_string(&settings).expect("settings should serialize");
         let parsed: AppConfig = toml::from_str(&serialized).expect("settings should parse");
 
+        assert_eq!(parsed.language, Language::Korean);
         assert_eq!(parsed.video_quality, "720p");
         assert_eq!(parsed.video_fps, "30 fps");
         assert!(parsed.trim_enabled);
@@ -297,6 +307,7 @@ mod tests {
     fn missing_fields_use_the_current_ui_defaults() {
         let parsed: AppConfig = toml::from_str("").expect("empty config should use defaults");
 
+        assert_eq!(parsed.language, Language::Japanese);
         assert_eq!(parsed.video_quality, "1080p");
         assert_eq!(parsed.video_fps, "60 fps");
         assert!(!parsed.trim_enabled);

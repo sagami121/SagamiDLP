@@ -1,6 +1,6 @@
 [package]
 name = "sagami-youtube-downloader"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 
 [[bin]]
@@ -8,6 +8,7 @@ name = "sagami-update-helper"
 path = "src/bin/update_helper.rs"
 
 [dependencies]
+sagami-dlp-i18n = { path = "sagami-dlp-i18n" }
 dirs = "5.0.1"
 gpui = "0.2.2"
 serde = { version = "1.0.229", features = ["derive"] }

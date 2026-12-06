@@ -42,17 +42,25 @@ impl Render for DownloaderApp {
 }
 
 impl DownloaderApp {
+    fn localized_option(&self, option: &str) -> String {
+        self.t(match option {
+            "Best" => "最高",
+            "Any" => "指定なし",
+            _ => option,
+        })
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (tool_color, tool_text) = if self.binaries_ready {
-            (GREEN, "yt-dlp / ffmpeg 準備完了")
+            (GREEN, self.t("yt-dlp / ffmpeg 準備完了"))
         } else {
-            (RED, "yt-dlp / ffmpeg が見つかりません")
+            (RED, self.t("yt-dlp / ffmpeg が見つかりません"))
         };
         let can_update = !self.downloading && !self.updating_yt_dlp && !self.updating_app;
         let update_label = if self.updating_yt_dlp {
-            "更新中..."
+            self.t("更新中...")
         } else {
-            "yt-dlp 更新"
+            self.t("yt-dlp 更新")
         };
         let update_button = if can_update {
             secondary_button("update-yt-dlp", update_label)
@@ -81,13 +89,14 @@ impl DownloaderApp {
             && !self.checking_app_update
             && !self.updating_app;
         let app_update_label = if self.updating_app {
-            "アプリ更新中...".to_owned()
+            self.t("アプリ更新中...")
         } else if self.checking_app_update {
-            "確認中...".to_owned()
+            self.t("確認中...")
         } else if let Some(release) = &self.available_app_update {
-            format!("{} に更新", release.tag)
+            self.t("{version} に更新")
+                .replace("{version}", &release.tag)
         } else {
-            "アプリ更新".to_owned()
+            self.t("アプリ更新")
         };
         let app_update_button = if can_update_app {
             if self.available_app_update.is_some() {
@@ -187,14 +196,44 @@ impl DownloaderApp {
                             .child(status_dot(tool_color))
                             .child(tool_text),
                     )
+                    .child(self.language_picker(cx))
                     .child(update_button)
                     .child(app_update_button)
                     .child(
-                        secondary_button("open-folder", "保存先を開く")
+                        secondary_button("open-folder", self.t("保存先を開く"))
                             .h(px(36.0))
                             .on_click(cx.listener(Self::open_folder)),
                     ),
             )
+    }
+
+    fn language_picker(&self, cx: &mut Context<DownloaderApp>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.t("言語"))
+            .children(Language::ALL.into_iter().map(|language| {
+                let active = self.config.language == language;
+                div()
+                    .id(SharedString::from(format!("language-{:?}", language)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(rgb(if active { TEXT } else { MUTED }))
+                    .when(active, |this| this.bg(rgb(BLUE)))
+                    .when(!active, |this| {
+                        this.cursor_pointer().hover(|style| style.bg(rgb(HOVER)))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_language(language, cx)
+                    }))
+                    .child(language.label())
+            }))
     }
 
     fn status_bar(&self) -> impl IntoElement {
@@ -210,7 +249,7 @@ impl DownloaderApp {
         } else {
             GREEN
         };
-        let message = self.status.lines().next().unwrap_or_default().to_owned();
+        let message = self.t(self.status.lines().next().unwrap_or_default());
         div()
             .flex()
             .items_center()
@@ -246,12 +285,18 @@ impl DownloaderApp {
                 language.code.is_empty() || self.audio_languages_url == self.url.trim()
             })
             .find(|language| language.code == self.audio_language)
-            .map(|language| language.label.clone())
+            .map(|language| {
+                if language.code.is_empty() {
+                    self.t("自動")
+                } else {
+                    language.label.clone()
+                }
+            })
             .unwrap_or_else(|| {
                 if self.audio_language.is_empty() {
-                    "自動".to_owned()
+                    self.t("自動")
                 } else {
-                    format!("{}（未検出）", self.audio_language)
+                    format!("{} ({})", self.audio_language, self.t("未検出"))
                 }
             });
         let url = self.url.trim();
@@ -264,13 +309,13 @@ impl DownloaderApp {
         };
 
         let (label, bg, text, clickable) = if self.downloading {
-            ("ダウンロードを停止", STOP, TEXT, true)
+            (self.t("ダウンロードを停止"), STOP, TEXT, true)
         } else if self.fetching_playlist {
-            ("動画一覧を取得中...", DISABLED, 0x6B7280, false)
+            (self.t("動画一覧を取得中..."), DISABLED, 0x6B7280, false)
         } else if can_start {
-            ("ダウンロードを開始", BLUE, TEXT, true)
+            (self.t("ダウンロードを開始"), BLUE, TEXT, true)
         } else {
-            ("ダウンロードを開始", DISABLED, 0x6B7280, false)
+            (self.t("ダウンロードを開始"), DISABLED, 0x6B7280, false)
         };
         let button = div()
             .id("download-button")
@@ -307,12 +352,12 @@ impl DownloaderApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_xl().child("動画をダウンロード"))
+                    .child(div().text_xl().child(self.t("動画をダウンロード")))
                     .child(
                         div()
                             .text_sm()
                             .text_color(rgb(MUTED))
-                            .child("URLを貼り付けて、形式・画質・音声を設定"),
+                            .child(self.t("URLを貼り付けて、形式・画質・音声を設定")),
                     ),
             )
             // URL
@@ -321,7 +366,7 @@ impl DownloaderApp {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(section_label("動画URL"))
+                    .child(section_label(self.t("動画URL")))
                     .child(
                         div()
                             .flex()
@@ -335,16 +380,16 @@ impl DownloaderApp {
                                 cx,
                             ))
                             .child(if self.url.is_empty() {
-                                secondary_button("paste-url", "貼り付け")
+                                secondary_button("paste-url", self.t("貼り付け"))
                                     .on_click(cx.listener(Self::paste_url))
                             } else {
-                                secondary_button("clear-url", "クリア")
+                                secondary_button("clear-url", self.t("クリア"))
                                     .on_click(cx.listener(Self::clear_url))
                             }),
                     )
                     .when(url_invalid, |this| {
                         this.child(hint(
-                            "http:// または https:// で始まるURLを入力してください",
+                            self.t("http:// または https:// で始まるURLを入力してください"),
                             RED,
                         ))
                     }),
@@ -367,12 +412,12 @@ impl DownloaderApp {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(section_label("トリミング（カット）"))
+                                    .child(section_label(self.t("トリミング（カット）")))
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(rgb(MUTED))
-                                            .child("指定した範囲だけをダウンロードします"),
+                                            .child(self.t("指定した範囲だけをダウンロードします")),
                                     ),
                             )
                             .child(toggle_switch(self.trimming_enabled)),
@@ -385,7 +430,7 @@ impl DownloaderApp {
                             .when(!self.trimming_enabled, |this| this.opacity(0.45))
                             .child(self.input_field(
                                 InputField::TrimStart,
-                                "開始 (例 0:00)",
+                                self.t("開始 (例 0:00)"),
                                 self.trimming_enabled,
                                 trim_error.is_some(),
                                 cx,
@@ -393,7 +438,7 @@ impl DownloaderApp {
                             .child(div().text_sm().text_color(rgb(MUTED)).child("～"))
                             .child(self.input_field(
                                 InputField::TrimEnd,
-                                "終了 (例 0:15)",
+                                self.t("終了 (例 0:15)"),
                                 self.trimming_enabled,
                                 trim_error.is_some(),
                                 cx,
@@ -409,7 +454,7 @@ impl DownloaderApp {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(section_label("保存先フォルダ"))
+                    .child(section_label(self.t("保存先フォルダ")))
                     .child(
                         div()
                             .flex()
@@ -417,13 +462,13 @@ impl DownloaderApp {
                             .gap_2()
                             .child(self.input_field(
                                 InputField::Folder,
-                                "保存先フォルダ",
+                                self.t("保存先フォルダ"),
                                 true,
                                 false,
                                 cx,
                             ))
                             .child(
-                                secondary_button("choose-folder", "参照")
+                                secondary_button("choose-folder", self.t("参照"))
                                     .on_click(cx.listener(Self::choose_folder)),
                             ),
                     ),
@@ -453,21 +498,21 @@ impl DownloaderApp {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(section_label("詳細設定"))
+                                    .child(section_label(self.t("詳細設定")))
                                     .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
                                         "{} · {} · {} · {} · {}",
                                         self.output_format.label(),
-                                        self.video_quality,
-                                        self.video_fps,
+                                        self.localized_option(&self.video_quality),
+                                        self.localized_option(&self.video_fps),
                                         audio_language_label,
-                                        self.filename_template.label()
+                                        self.t(self.filename_template.label())
                                     ))),
                             )
                             .child(div().text_xs().text_color(rgb(MUTED)).child(
                                 if self.advanced_settings_open {
-                                    "閉じる"
+                                    self.t("閉じる")
                                 } else {
-                                    "開く"
+                                    self.t("開く")
                                 },
                             )),
                     )
@@ -501,9 +546,9 @@ impl DownloaderApp {
                                             .flex_col()
                                             .gap_3()
                                             .px_3()
-                                            .child(section_label("出力設定"))
+                                            .child(section_label(self.t("出力設定")))
                                             .child(captioned(
-                                                "形式",
+                                                self.t("形式"),
                                                 self.segmented(
                                                     "format",
                                                     &OutputFormat::LABELS,
@@ -515,9 +560,9 @@ impl DownloaderApp {
                                             ))
                                             .child(captioned(
                                                 if audio {
-                                                    "解像度（音声のみでは無効）"
+                                                    self.t("解像度（音声のみでは無効）")
                                                 } else {
-                                                    "解像度"
+                                                    self.t("解像度")
                                                 },
                                                 self.segmented(
                                                     "quality",
@@ -529,7 +574,7 @@ impl DownloaderApp {
                                                 ),
                                             ))
                                             .child(captioned(
-                                                "フレームレート",
+                                                self.t("フレームレート"),
                                                 self.segmented(
                                                     "fps",
                                                     &FPS_OPTIONS,
@@ -540,7 +585,7 @@ impl DownloaderApp {
                                                 ),
                                             ))
                                             .child(captioned(
-                                                "音声品質（MP3 / M4A）",
+                                                self.t("音声品質（MP3 / M4A）"),
                                                 div()
                                                     .flex()
                                                     .flex_col()
@@ -555,19 +600,19 @@ impl DownloaderApp {
                                                     ))
                                                     .child(hint(
                                                         if self.output_format == OutputFormat::Wav {
-                                                            "WAV は非圧縮のため品質設定は適用されません"
+                                                            self.t("WAV は非圧縮のため品質設定は適用されません")
                                                         } else if self.output_format.supports_audio_quality() {
-                                                            "ビットレートが高いほど音質・ファイルサイズが大きくなります"
+                                                            self.t("ビットレートが高いほど音質・ファイルサイズが大きくなります")
                                                         } else {
-                                                            "音声形式を選択すると設定できます"
+                                                            self.t("音声形式を選択すると設定できます")
                                                         },
                                                         MUTED,
                                                     )),
                                             ))
-                                            .child(captioned("音声言語", self.audio_language_picker(cx)))
-                                            .child(captioned("字幕", self.subtitle_picker(cx)))
+                                            .child(captioned(self.t("音声言語"), self.audio_language_picker(cx)))
+                                            .child(captioned(self.t("字幕"), self.subtitle_picker(cx)))
                                             .child(captioned(
-                                                "ファイル名",
+                                                self.t("ファイル名"),
                                                 div()
                                                     .flex()
                                                     .flex_col()
@@ -581,8 +626,8 @@ impl DownloaderApp {
                                                         cx,
                                                     ))
                                                     .child(hint(
-                                                        self.filename_template
-                                                            .preview(self.output_format.as_str()),
+                                                        self.t(self.filename_template.preview_template())
+                                                            .replace("{ext}", self.output_format.as_str()),
                                                         MUTED,
                                                     )),
                                             )),
@@ -624,12 +669,18 @@ impl DownloaderApp {
                 language.code.is_empty() || self.audio_languages_url == self.url.trim()
             })
             .find(|language| language.code == self.audio_language)
-            .map(|language| language.label.clone())
+            .map(|language| {
+                if language.code.is_empty() {
+                    self.t("自動")
+                } else {
+                    language.label.clone()
+                }
+            })
             .unwrap_or_else(|| {
                 if self.audio_language.is_empty() {
-                    "自動".to_owned()
+                    self.t("自動")
                 } else {
-                    format!("{}（未検出）", self.audio_language)
+                    format!("{} ({})", self.audio_language, self.t("未検出"))
                 }
             });
         div()
@@ -658,15 +709,15 @@ impl DownloaderApp {
                             .hover(|style| style.bg(rgb(HOVER)))
                             .on_click(cx.listener(Self::toggle_audio_language_picker))
                             .child(div().text_sm().child(selected_label))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("選択 ▾")),
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(self.t("選択 ▾"))),
                     )
                     .child(
                         secondary_button(
                             "fetch-audio-languages",
                             if self.fetching_audio_languages {
-                                "候補取得中..."
+                                self.t("候補取得中...")
                             } else {
-                                "候補を取得（-F）"
+                                self.t("候補を取得（-F）")
                             },
                         )
                         .on_click(cx.listener(Self::fetch_audio_languages)),
@@ -693,7 +744,11 @@ impl DownloaderApp {
                                 })
                                 .map(|language| {
                                     let code = language.code.clone();
-                                    let label = language.label.clone();
+                                    let label = if code.is_empty() {
+                                        self.t("自動")
+                                    } else {
+                                        language.label.clone()
+                                    };
                                     let selected = code == self.audio_language;
                                     div()
                                         .id(SharedString::from(format!("audio-language-{code}")))
@@ -720,7 +775,7 @@ impl DownloaderApp {
                 )
             })
             .child(hint(
-                "候補は yt-dlp -F の音声形式から取得します。検出されない場合は自動選択になります。",
+                self.t("候補は yt-dlp -F の音声形式から取得します。検出されない場合は自動選択になります。"),
                 MUTED,
             ))
     }
@@ -734,18 +789,18 @@ impl DownloaderApp {
             .find(|language| language.code == self.subtitle_language)
             .map(|language| {
                 let source = match (language.has_manual, language.has_automatic) {
-                    (true, true) => "手動・自動字幕",
-                    (true, false) => "手動字幕",
-                    (false, true) => "自動字幕",
-                    (false, false) => "字幕",
+                    (true, true) => self.t("手動・自動字幕"),
+                    (true, false) => self.t("手動字幕"),
+                    (false, true) => self.t("自動字幕"),
+                    (false, false) => self.t("字幕"),
                 };
-                format!("{}（{source}）", language.label)
+                format!("{} ({source})", language.label)
             })
             .unwrap_or_else(|| {
                 if self.subtitle_language.is_empty() {
-                    "言語を選択してください".to_owned()
+                    self.t("言語を選択してください")
                 } else {
-                    format!("{}（未検出）", self.subtitle_language)
+                    format!("{} ({})", self.subtitle_language, self.t("未検出"))
                 }
             });
 
@@ -765,12 +820,12 @@ impl DownloaderApp {
                         div()
                             .flex()
                             .flex_col()
-                            .child(section_label("字幕を SRT ファイルで保存"))
+                            .child(section_label(self.t("字幕を SRT ファイルで保存")))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(MUTED))
-                                    .child("手動字幕・自動生成字幕に対応"),
+                                    .child(self.t("手動字幕・自動生成字幕に対応")),
                             ),
                     )
                     .child(toggle_switch(self.subtitles_enabled)),
@@ -798,15 +853,20 @@ impl DownloaderApp {
                                 .hover(|style| style.bg(rgb(HOVER)))
                                 .on_click(cx.listener(Self::toggle_subtitle_language_picker))
                                 .child(div().text_sm().child(selected_label))
-                                .child(div().text_xs().text_color(rgb(MUTED)).child("選択 ▾")),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(self.t("選択 ▾")),
+                                ),
                         )
                         .child(
                             secondary_button(
                                 "fetch-subtitle-languages",
                                 if self.fetching_subtitle_languages {
-                                    "候補取得中..."
+                                    self.t("候補取得中...")
                                 } else {
-                                    "候補を取得"
+                                    self.t("候補を取得")
                                 },
                             )
                             .on_click(cx.listener(Self::fetch_subtitle_languages)),
@@ -833,10 +893,10 @@ impl DownloaderApp {
                                         let label = language.label.clone();
                                         let source =
                                             match (language.has_manual, language.has_automatic) {
-                                                (true, true) => "手動・自動字幕",
-                                                (true, false) => "手動字幕",
-                                                (false, true) => "自動字幕",
-                                                (false, false) => "字幕",
+                                                (true, true) => self.t("手動・自動字幕"),
+                                                (true, false) => self.t("手動字幕"),
+                                                (false, true) => self.t("自動字幕"),
+                                                (false, false) => self.t("字幕"),
                                             };
                                         let selected = code == self.subtitle_language;
                                         div()
@@ -868,7 +928,7 @@ impl DownloaderApp {
             })
             .when(self.subtitles_enabled, |this| {
                 this.child(hint(
-                    "選択した言語の字幕を動画と同じフォルダに .srt で保存します",
+                    self.t("選択した言語の字幕を動画と同じフォルダに .srt で保存します"),
                     MUTED,
                 ))
             })
@@ -912,10 +972,12 @@ impl DownloaderApp {
                         .on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| pick(this, option, cx)),
                         )
-                        .child(option)
+                        .child(self.localized_option(option))
                         .into_any_element()
                 } else {
-                    segment.child(option).into_any_element()
+                    segment
+                        .child(self.localized_option(option))
+                        .into_any_element()
                 }
             }))
     }
@@ -928,7 +990,7 @@ impl DownloaderApp {
                 info.eta.clone(),
                 info.title.clone(),
             ),
-            None => (0, String::new(), String::new(), "接続中…".to_owned()),
+            None => (0, String::new(), String::new(), self.t("接続中…")),
         };
         div()
             .flex()
@@ -942,9 +1004,12 @@ impl DownloaderApp {
             .when_some(self.playlist_progress, |this, playlist| {
                 let remaining = playlist_remaining_count(playlist);
                 let position_label = if playlist.current == 0 {
-                    format!("全 {} 件", playlist.total)
+                    self.t("全 {count} 件")
+                        .replace("{count}", &playlist.total.to_string())
                 } else {
-                    format!("{} / {} 件目", playlist.current, playlist.total)
+                    self.t("{current} / {total} 件目")
+                        .replace("{current}", &playlist.current.to_string())
+                        .replace("{total}", &playlist.total.to_string())
                 };
                 this.child(
                     div()
@@ -954,9 +1019,10 @@ impl DownloaderApp {
                         .text_xs()
                         .child(div().text_color(rgb(MUTED)).child(position_label))
                         .child(
-                            div()
-                                .text_color(rgb(BLUE))
-                                .child(format!("残り {remaining} 件")),
+                            div().text_color(rgb(BLUE)).child(
+                                self.t("残り {count} 件")
+                                    .replace("{count}", &remaining.to_string()),
+                            ),
                         ),
                 )
             })
@@ -968,7 +1034,7 @@ impl DownloaderApp {
                     .gap_3()
                     .child(div().flex_1().min_w(px(0.0)).truncate().text_sm().child(
                         if title.is_empty() {
-                            "ダウンロード中".to_owned()
+                            self.t("ダウンロード中")
                         } else {
                             title
                         },
@@ -990,16 +1056,17 @@ impl DownloaderApp {
                     .justify_between()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child(format!("速度 {}", or_dash(&speed)))
-                    .child(format!("残り {}", or_dash(&eta))),
+                    .child(format!("{} {}", self.t("速度"), or_dash(&speed)))
+                    .child(format!("{} {}", self.t("残り"), or_dash(&eta))),
             )
     }
 
     fn result_card(&self, output: LastDownloadOutput, cx: &mut Context<Self>) -> impl IntoElement {
         let title = if output.is_collection {
-            format!("{}件の動画をダウンロードしました", output.count)
+            self.t("{count} 件の動画をダウンロードしました")
+                .replace("{count}", &output.count.to_string())
         } else {
-            "ダウンロードが完了しました".to_owned()
+            self.t("ダウンロードが完了しました")
         };
         let subtitle = if output.is_collection {
             output
@@ -1014,7 +1081,11 @@ impl DownloaderApp {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default()
         };
-        let elapsed_text = format!("所要時間: {}", format_elapsed(output.elapsed));
+        let elapsed_text = format!(
+            "{}{}",
+            self.t("所要時間: "),
+            format_elapsed_for_language(self.config.language, output.elapsed)
+        );
         let path = output.path;
         div()
             .flex()
@@ -1053,14 +1124,14 @@ impl DownloaderApp {
                     .flex()
                     .gap_2()
                     .child(
-                        secondary_button("reveal-file", "ファイルの場所を開く")
+                        secondary_button("reveal-file", self.t("ファイルの場所を開く"))
                             .h(px(36.0))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.reveal(&path, cx)
                             })),
                     )
                     .child(
-                        secondary_button("dismiss-result", "閉じる")
+                        secondary_button("dismiss-result", self.t("閉じる"))
                             .h(px(36.0))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.last_output = None;
@@ -1082,12 +1153,6 @@ impl DownloaderApp {
             .bg(rgb(RED_BG))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(RED))
-                    .child("ダウンロードに失敗しました"),
-            )
-            .child(
-                div()
                     .max_h(px(140.0))
                     .overflow_hidden()
                     .text_xs()
@@ -1099,7 +1164,7 @@ impl DownloaderApp {
                     .flex()
                     .gap_2()
                     .child(
-                        secondary_button("error-detail-open", "詳細を見る")
+                        secondary_button("error-detail-open", self.t("詳細を見る"))
                             .h(px(36.0))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.error_detail_open = true;
@@ -1107,12 +1172,12 @@ impl DownloaderApp {
                             })),
                     )
                     .child(
-                        secondary_button("copy-error", "ログをコピー")
+                        secondary_button("copy-error", self.t("ログをコピー"))
                             .h(px(36.0))
                             .on_click(cx.listener(Self::copy_error_log)),
                     )
                     .child(
-                        secondary_button("dismiss-error", "閉じる")
+                        secondary_button("dismiss-error", self.t("閉じる"))
                             .h(px(36.0))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.error_detail = None;
@@ -1152,9 +1217,14 @@ impl DownloaderApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_base().text_color(rgb(RED)).child("エラーの詳細"))
                             .child(
-                                secondary_button("error-detail-close-top", "閉じる")
+                                div()
+                                    .text_base()
+                                    .text_color(rgb(RED))
+                                    .child(self.t("エラーの詳細")),
+                            )
+                            .child(
+                                secondary_button("error-detail-close-top", self.t("閉じる"))
                                     .h(px(32.0))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.error_detail_open = false;
@@ -1180,12 +1250,12 @@ impl DownloaderApp {
                             .justify_end()
                             .gap_2()
                             .child(
-                                secondary_button("error-detail-copy", "ログをコピー")
+                                secondary_button("error-detail-copy", self.t("ログをコピー"))
                                     .h(px(36.0))
                                     .on_click(cx.listener(Self::copy_error_log)),
                             )
                             .child(
-                                secondary_button("error-detail-close", "閉じる")
+                                secondary_button("error-detail-close", self.t("閉じる"))
                                     .h(px(36.0))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.error_detail_open = false;
@@ -1213,7 +1283,7 @@ impl DownloaderApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_base().child("最近のダウンロード"))
+                    .child(div().text_base().child(self.t("最近のダウンロード")))
                     .when(!history.is_empty(), |this| {
                         this.child(
                             div()
@@ -1223,7 +1293,7 @@ impl DownloaderApp {
                                 .cursor_pointer()
                                 .hover(|style| style.text_color(rgb(TEXT)))
                                 .on_click(cx.listener(Self::clear_history))
-                                .child("消去"),
+                                .child(self.t("消去")),
                         )
                     }),
             )
@@ -1232,7 +1302,7 @@ impl DownloaderApp {
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child("完了したダウンロードがここに表示されます"),
+                        .child(self.t("完了したダウンロードがここに表示されます")),
                 )
             })
             .children(history.iter().enumerate().map(|(index, entry)| {
@@ -1275,25 +1345,29 @@ impl DownloaderApp {
         let visible_count = visible.len();
 
         let source_kind = if dialog.info.is_channel {
-            "チャンネル"
+            self.t("チャンネル")
         } else {
-            "プレイリスト"
+            self.t("プレイリスト")
         };
         let detected_message = if dialog.info.source_name.is_empty() {
-            format!("{source_kind}を検出しました（{total} 件）。")
+            self.t("{source}を検出しました（{count} 件）。")
+                .replace("{source}", &source_kind)
+                .replace("{count}", &total.to_string())
         } else {
-            format!(
-                "{source_kind}「{}」を検出しました（{total} 件）。",
-                dialog.info.source_name
-            )
+            self.t("{source}「{name}」を検出しました（{count} 件）。")
+                .replace("{source}", &source_kind)
+                .replace("{name}", &dialog.info.source_name)
+                .replace("{count}", &total.to_string())
         };
 
         let sanitized_folder = playlist::sanitize_folder_name(&dialog.info.source_name);
         let create_folder_enabled = sanitized_folder.is_some();
         let create_folder_checked = create_folder_enabled && self.create_collection_folder;
         let folder_checkbox_label = match &sanitized_folder {
-            Some(name) => format!("フォルダを作成して保存（{name}）"),
-            None => "フォルダを作成して保存（名前を取得できませんでした）".to_owned(),
+            Some(name) => self
+                .t("フォルダを作成して保存（{name}）")
+                .replace("{name}", name),
+            None => self.t("フォルダを作成して保存（名前を取得できませんでした）"),
         };
 
         let sort_buttons = PlaylistSortMode::ALL.into_iter().map(|(mode, label)| {
@@ -1316,7 +1390,7 @@ impl DownloaderApp {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_playlist_sort(mode, cx);
                 }))
-                .child(label)
+                .child(self.t(label))
         });
 
         let selected_button = if selected_count > 0 {
@@ -1336,7 +1410,10 @@ impl DownloaderApp {
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(HOVER)))
                 .on_click(cx.listener(Self::download_selected_playlist))
-                .child(format!("選択のみダウンロード ({selected_count})"))
+                .child(
+                    self.t("選択のみダウンロード ({count})")
+                        .replace("{count}", &selected_count.to_string()),
+                )
         } else {
             div()
                 .id("playlist-download-selected")
@@ -1352,7 +1429,7 @@ impl DownloaderApp {
                 .text_sm()
                 .text_color(rgb(0x6B7280))
                 .cursor_not_allowed()
-                .child("選択のみダウンロード")
+                .child(self.t("選択のみダウンロード"))
         };
 
         div()
@@ -1382,9 +1459,9 @@ impl DownloaderApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_base().child("動画選択"))
+                            .child(div().text_base().child(self.t("動画選択")))
                             .child(
-                                secondary_button("playlist-close", "閉じる")
+                                secondary_button("playlist-close", self.t("閉じる"))
                                     .h(px(32.0))
                                     .on_click(cx.listener(Self::close_playlist_dialog)),
                             ),
@@ -1404,7 +1481,7 @@ impl DownloaderApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(MUTED))
-                                    .child("ダウンロードする動画を選択してください。"),
+                                    .child(self.t("ダウンロードする動画を選択してください。")),
                             ),
                     )
                     .child(
@@ -1412,12 +1489,17 @@ impl DownloaderApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("並び順"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(self.t("並び順")),
+                            )
                             .children(sort_buttons),
                     )
                     .child(div().flex().w_full().child(self.input_field(
                         InputField::PlaylistSearch,
-                        "タイトルで検索...",
+                        self.t("タイトルで検索..."),
                         true,
                         false,
                         cx,
@@ -1427,28 +1509,33 @@ impl DownloaderApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                "表示: {visible_count} 件 / 選択中: {selected_count} / {total} 件"
-                            )))
+                            .child(
+                                div().text_xs().text_color(rgb(MUTED)).child(
+                                    self.t("表示: {visible} 件 / 選択中: {selected} / {total} 件")
+                                        .replace("{visible}", &visible_count.to_string())
+                                        .replace("{selected}", &selected_count.to_string())
+                                        .replace("{total}", &total.to_string()),
+                                ),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        secondary_button("playlist-select-all", "全部選択")
+                                        secondary_button("playlist-select-all", self.t("全部選択"))
                                             .h(px(30.0))
                                             .on_click(
                                                 cx.listener(Self::select_all_playlist_entries),
                                             ),
                                     )
                                     .child(
-                                        secondary_button("playlist-invert", "選択反転")
+                                        secondary_button("playlist-invert", self.t("選択反転"))
                                             .h(px(30.0))
                                             .on_click(cx.listener(Self::invert_playlist_selection)),
                                     )
                                     .child(
-                                        secondary_button("playlist-clear-all", "全解除")
+                                        secondary_button("playlist-clear-all", self.t("全解除"))
                                             .h(px(30.0))
                                             .on_click(
                                                 cx.listener(Self::clear_all_playlist_entries),
@@ -1475,7 +1562,7 @@ impl DownloaderApp {
                                         .p_4()
                                         .text_sm()
                                         .text_color(rgb(MUTED))
-                                        .child("一致する動画がありません"),
+                                        .child(self.t("一致する動画がありません")),
                                 )
                             })
                             .children(visible.into_iter().map(|entry| {
@@ -1590,7 +1677,7 @@ impl DownloaderApp {
                             .justify_end()
                             .gap_2()
                             .child(
-                                secondary_button("playlist-cancel", "キャンセル")
+                                secondary_button("playlist-cancel", self.t("キャンセル"))
                                     .h(px(38.0))
                                     .on_click(cx.listener(Self::close_playlist_dialog)),
                             )
@@ -1610,7 +1697,7 @@ impl DownloaderApp {
                                     .cursor_pointer()
                                     .hover(|style| style.opacity(0.9))
                                     .on_click(cx.listener(Self::download_all_playlist))
-                                    .child("全部ダウンロード"),
+                                    .child(self.t("全部ダウンロード")),
                             ),
                     ),
             )
