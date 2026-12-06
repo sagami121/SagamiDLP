@@ -5,6 +5,8 @@
     Version  : x.y.z 形式のバージョン
     ExeName  : アプリの実行ファイル名 (例: sagami-youtube-downloader.exe)
     ExePath  : ビルド済み実行ファイルのフルパス
+    HelperName: 更新ヘルパーの実行ファイル名
+    HelperPath: 更新ヘルパーのフルパス
     BinDir   : yt-dlp.exe / ffmpeg.exe を含むフォルダ
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
@@ -39,6 +41,9 @@
     <ComponentGroup Id="AppFiles">
       <Component Directory="INSTALLFOLDER">
         <File Id="MainExe" Source="$(ExePath)" Name="$(ExeName)" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Id="UpdateHelperExe" Source="$(HelperPath)" Name="$(HelperName)" />
       </Component>
       <Component Directory="BinFolder">
         <File Id="YtDlpExe" Source="$(BinDir)\yt-dlp.exe" Name="yt-dlp.exe" />
