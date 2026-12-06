@@ -1,9 +1,10 @@
-use crate::{downloader::decode_process_output, error::AppError};
+use crate::error::AppError;
+use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     env, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::mpsc::Sender,
     thread,
 };
@@ -112,27 +113,63 @@ pub fn download_and_prepare_installer(
 
 pub fn launch_installer(msi_path: &Path) -> Result<(), AppError> {
     tracing::info!(path = %msi_path.display(), "Launching MSI installer");
-    let exe_path = env::current_exe().ok();
-    let script = r#"
-$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', $env:SAGAMI_MSI_PATH, '/passive' -PassThru -Wait
-if (($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) -and $env:SAGAMI_EXE_PATH -and (Test-Path -LiteralPath $env:SAGAMI_EXE_PATH)) {
-    Start-Process -FilePath $env:SAGAMI_EXE_PATH
-}
-"#;
-    let mut command = powershell_command(script);
+
+    if let Ok(app_path) = env::current_exe()
+        && let Some(app_dir) = app_path.parent()
+    {
+        let installed_helper = app_dir.join("sagami-update-helper.exe");
+        if installed_helper.is_file() {
+            return launch_installer_with_helper(msi_path, &app_path, &installed_helper);
+        }
+    }
+
+    tracing::warn!("Update helper not found; starting MSI directly without restart support");
+    let mut command = Command::new("msiexec.exe");
     command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env("SAGAMI_MSI_PATH", msi_path)
-        .env(
-            "SAGAMI_EXE_PATH",
-            exe_path
-                .as_deref()
-                .map(|path| path.as_os_str())
-                .unwrap_or_default(),
-        );
+        .args(["/i"])
+        .arg(msi_path)
+        .arg("/passive")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
     command.spawn().map_err(AppError::SpawnInstaller)?;
+    Ok(())
+}
+
+fn launch_installer_with_helper(
+    msi_path: &Path,
+    app_path: &Path,
+    installed_helper: &Path,
+) -> Result<(), AppError> {
+    let staging_dir = env::temp_dir().join("SagamiDLP-update");
+    fs::create_dir_all(&staging_dir).map_err(|source| AppError::PrepareUpdateHelper {
+        path: staging_dir.clone(),
+        source,
+    })?;
+    let staged_helper =
+        staging_dir.join(format!("sagami-update-helper-{}.exe", std::process::id()));
+    fs::copy(installed_helper, &staged_helper).map_err(|source| AppError::PrepareUpdateHelper {
+        path: staged_helper.clone(),
+        source,
+    })?;
+
+    let mut command = Command::new(&staged_helper);
+    command
+        .arg("--install-and-restart")
+        .arg(msi_path)
+        .arg(app_path)
+        .arg(std::process::id().to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    if let Err(source) = command.spawn() {
+        let _ = fs::remove_file(&staged_helper);
+        return Err(AppError::SpawnInstaller(source));
+    }
     Ok(())
 }
 
@@ -150,41 +187,8 @@ fn cleanup_update_dir() {
 }
 
 fn run_update_check() -> Result<AppUpdateStatus, AppError> {
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$headers = @{ 'User-Agent' = "SagamiDLP/$($env:SAGAMI_APP_VERSION)" }
-$release = Invoke-RestMethod -Uri $env:SAGAMI_RELEASE_API -Headers $headers -TimeoutSec 15
-$msi = $release.assets | Where-Object { $_.name -like '*.msi' } | Select-Object -First 1
-if (-not $msi) { throw 'Release does not contain an MSI installer asset.' }
-$sha = $release.assets | Where-Object { $_.name -eq "$($msi.name).sha256" } | Select-Object -First 1
-Write-Output "TAG=$($release.tag_name)"
-Write-Output "MSI_NAME=$($msi.name)"
-Write-Output "MSI_URL=$($msi.browser_download_url)"
-if ($sha) { Write-Output "SHA_URL=$($sha.browser_download_url)" }
-"#;
-
-    let mut command = powershell_command(script);
-    command
-        .env("SAGAMI_RELEASE_API", LATEST_RELEASE_API)
-        .env("SAGAMI_APP_VERSION", CURRENT_VERSION);
-
-    let output = command
-        .output()
-        .map_err(|error| AppError::AppUpdateCheckFailed(error.to_string()))?;
-    if !output.status.success() {
-        let stderr = decode_process_output(&output.stderr);
-        let stdout = decode_process_output(&output.stdout);
-        let detail = [stderr.trim(), stdout.trim()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err(AppError::AppUpdateCheckFailed(detail));
-    }
-
-    let stdout = decode_process_output(&output.stdout);
-    let release = parse_release_output(&stdout)?;
+    let response = curl_get(LATEST_RELEASE_API, 15).map_err(AppError::AppUpdateCheckFailed)?;
+    let release = parse_release_json(&response)?;
     if is_newer_version(CURRENT_VERSION, &release.version)? {
         Ok(AppUpdateStatus::Available(release))
     } else {
@@ -195,112 +199,198 @@ if ($sha) { Write-Output "SHA_URL=$($sha.browser_download_url)" }
 }
 
 fn run_installer_download(release: &ReleaseInfo) -> Result<PathBuf, AppError> {
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$dir = Join-Path ([System.IO.Path]::GetTempPath()) 'SagamiDLP-update'
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-$msiPath = Join-Path $dir $env:SAGAMI_MSI_NAME
-Invoke-WebRequest -Uri $env:SAGAMI_MSI_URL -OutFile $msiPath -TimeoutSec 120
-if ($env:SAGAMI_SHA_URL) {
-    $shaPath = "$msiPath.sha256"
-    Invoke-WebRequest -Uri $env:SAGAMI_SHA_URL -OutFile $shaPath -TimeoutSec 30
-    $expected = ((Get-Content -Path $shaPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
-    $actual = (Get-FileHash -Path $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($expected -ne $actual) {
-        Remove-Item -Path $msiPath -Force -ErrorAction SilentlyContinue
-        throw "SHA-256 verification failed (expected $expected, got $actual)"
+    if !release.msi_url.starts_with("https://github.com/")
+        || release.msi_name.chars().any(|ch| matches!(ch, '/' | '\\'))
+        || !release.msi_name.to_ascii_lowercase().ends_with(".msi")
+    {
+        return Err(AppError::AppUpdateDownloadFailed(
+            "リリースのインストーラー情報が不正です".to_owned(),
+        ));
     }
-}
-Write-Output $msiPath
-"#;
+    if release
+        .sha_url
+        .as_deref()
+        .is_some_and(|url| !url.starts_with("https://github.com/"))
+    {
+        return Err(AppError::AppUpdateDownloadFailed(
+            "SHA-256 ファイルの URL が不正です".to_owned(),
+        ));
+    }
 
-    let mut command = powershell_command(script);
-    command
-        .env("SAGAMI_MSI_NAME", &release.msi_name)
-        .env("SAGAMI_MSI_URL", &release.msi_url)
-        .env("SAGAMI_SHA_URL", release.sha_url.as_deref().unwrap_or(""));
-
-    let output = command
-        .output()
+    let dir = env::temp_dir().join("SagamiDLP-update");
+    fs::create_dir_all(&dir)
         .map_err(|error| AppError::AppUpdateDownloadFailed(error.to_string()))?;
-    if !output.status.success() {
-        let stderr = decode_process_output(&output.stderr);
-        let stdout = decode_process_output(&output.stdout);
-        let detail = [stderr.trim(), stdout.trim()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err(AppError::AppUpdateDownloadFailed(detail));
+    let path = dir.join(&release.msi_name);
+    if let Err(error) = download_to_file(&release.msi_url, &path, 120) {
+        let _ = fs::remove_file(&path);
+        return Err(AppError::AppUpdateDownloadFailed(error));
+    }
+    if !path.is_file() || fs::metadata(&path).is_ok_and(|metadata| metadata.len() == 0) {
+        let _ = fs::remove_file(&path);
+        return Err(AppError::AppUpdateDownloadFailed(
+            "ダウンロードしたインストーラーが空です".to_owned(),
+        ));
     }
 
-    let path = decode_process_output(&output.stdout)
-        .lines()
-        .rfind(|line| !line.trim().is_empty())
-        .map(|line| PathBuf::from(line.trim()))
-        .ok_or_else(|| {
-            AppError::AppUpdateDownloadFailed(
-                "保存されたインストーラーのパスを取得できません".to_owned(),
-            )
-        })?;
-    if !path.is_file() {
-        return Err(AppError::AppUpdateDownloadFailed(format!(
-            "インストーラーが見つかりません: {}",
-            path.display()
-        )));
+    if let Some(sha_url) = &release.sha_url {
+        let verification = curl_get(sha_url, 30).and_then(|checksum| {
+            fs::read(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|installer| verify_sha256(&installer, &checksum))
+        });
+        if let Err(error) = verification {
+            let _ = fs::remove_file(&path);
+            return Err(AppError::AppUpdateDownloadFailed(error));
+        }
     }
     Ok(path)
 }
 
-fn powershell_command(script: &str) -> Command {
-    let mut command = Command::new("powershell.exe");
+fn curl_get(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
+    let mut command = curl_command();
+    let output = command
+        .args([
+            "--disable",
+            "--fail",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            &timeout_secs.to_string(),
+            "--user-agent",
+            &format!("SagamiDLP/{CURRENT_VERSION}"),
+            url,
+        ])
+        .output()
+        .map_err(|error| format!("curl.exe を起動できません: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    Ok(output.stdout)
+}
+
+fn download_to_file(url: &str, path: &Path, timeout_secs: u64) -> Result<(), String> {
+    let timeout = timeout_secs.to_string();
+    let output = curl_command()
+        .args([
+            "--disable",
+            "--fail",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            &timeout,
+            "--user-agent",
+            &format!("SagamiDLP/{CURRENT_VERSION}"),
+            "--output",
+        ])
+        .arg(path)
+        .arg(url)
+        .output()
+        .map_err(|error| format!("curl.exe を起動できません: {error}"))?;
+    if !output.status.success() {
+        let _ = fs::remove_file(path);
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if detail.is_empty() {
+            format!(
+                "curl.exe が終了コード {:?} で失敗しました",
+                output.status.code()
+            )
+        } else {
+            detail
+        });
+    }
+    Ok(())
+}
+
+fn verify_sha256(installer: &[u8], checksum_file: &[u8]) -> Result<(), String> {
+    let checksum = std::str::from_utf8(checksum_file).map_err(|error| error.to_string())?;
+    let expected = checksum
+        .split_whitespace()
+        .next()
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| "SHA-256 の形式が不正です".to_owned())?;
+    let actual = Sha256::digest(installer)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("");
+    if actual.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err("SHA-256 の検証に失敗しました".to_owned())
+    }
+}
+
+fn curl_command() -> Command {
+    let mut command = Command::new("curl.exe");
     command
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     command
 }
 
-fn parse_release_output(output: &str) -> Result<ReleaseInfo, AppError> {
-    let mut tag = None;
-    let mut msi_name = None;
-    let mut msi_url = None;
-    let mut sha_url = None;
-
-    for line in output.lines() {
-        let line = line.trim();
-        if let Some(value) = line.strip_prefix("TAG=") {
-            tag = Some(value.trim().to_owned());
-        } else if let Some(value) = line.strip_prefix("MSI_NAME=") {
-            msi_name = Some(value.trim().to_owned());
-        } else if let Some(value) = line.strip_prefix("MSI_URL=") {
-            msi_url = Some(value.trim().to_owned());
-        } else if let Some(value) = line.strip_prefix("SHA_URL=") {
-            let value = value.trim();
-            if !value.is_empty() {
-                sha_url = Some(value.to_owned());
-            }
-        }
-    }
-
-    let tag = tag
+fn parse_release_json(contents: &[u8]) -> Result<ReleaseInfo, AppError> {
+    let value: serde_json::Value = serde_json::from_slice(contents).map_err(|error| {
+        AppError::AppUpdateCheckFailed(format!("GitHub の応答を解析できません: {error}"))
+    })?;
+    let tag = value
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| AppError::AppUpdateCheckFailed("リリースタグを取得できません".to_owned()))?;
-    let msi_name = msi_name.filter(|value| !value.is_empty()).ok_or_else(|| {
-        AppError::AppUpdateCheckFailed("MSI ファイル名を取得できません".to_owned())
-    })?;
-    let msi_url = msi_url.filter(|value| !value.is_empty()).ok_or_else(|| {
+    let assets = value
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            AppError::AppUpdateCheckFailed("リリースファイルを取得できません".to_owned())
+        })?;
+    let asset_url = |asset: &serde_json::Value| {
+        asset
+            .get("browser_download_url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let msi = assets
+        .iter()
+        .find(|asset| {
+            asset
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".msi"))
+        })
+        .ok_or_else(|| {
+            AppError::AppUpdateCheckFailed("MSI インストーラーがありません".to_owned())
+        })?;
+    let msi_name = msi
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let msi_url = asset_url(msi).ok_or_else(|| {
         AppError::AppUpdateCheckFailed("MSI ダウンロード URL を取得できません".to_owned())
     })?;
+    let sha_name = format!("{msi_name}.sha256");
+    let sha_url = assets
+        .iter()
+        .find(|asset| {
+            asset.get("name").and_then(serde_json::Value::as_str) == Some(sha_name.as_str())
+        })
+        .and_then(asset_url);
 
-    let version = tag.strip_prefix('v').unwrap_or(&tag).to_owned();
     Ok(ReleaseInfo {
-        tag,
-        version,
+        tag: tag.to_owned(),
+        version: tag.strip_prefix('v').unwrap_or(tag).to_owned(),
         msi_name,
         msi_url,
         sha_url,
@@ -346,7 +436,7 @@ fn is_newer_version(current: &str, latest: &str) -> Result<bool, AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer_version, parse_release_output};
+    use super::{is_newer_version, parse_release_json, verify_sha256};
 
     #[test]
     fn compares_release_versions() {
@@ -358,26 +448,48 @@ mod tests {
     }
 
     #[test]
-    fn parses_release_metadata_output() {
-        let release = parse_release_output(
-            "TAG=v0.2.0\nMSI_NAME=SagamiDLP-0.2.0-Windows-Setup.msi\nMSI_URL=https://example.com/setup.msi\nSHA_URL=https://example.com/setup.msi.sha256\n",
+    fn parses_github_release_json() {
+        let release = parse_release_json(
+            br#"{"tag_name":"v0.2.0","assets":[{"name":"SagamiDLP-0.2.0-Windows-Setup.msi","browser_download_url":"https://github.com/sagami121/SagamiDLP/releases/download/v0.2.0/setup.msi"},{"name":"SagamiDLP-0.2.0-Windows-Setup.msi.sha256","browser_download_url":"https://github.com/sagami121/SagamiDLP/releases/download/v0.2.0/setup.msi.sha256"}]}"#,
         )
         .expect("valid release metadata should parse");
 
         assert_eq!(release.tag, "v0.2.0");
         assert_eq!(release.version, "0.2.0");
         assert_eq!(release.msi_name, "SagamiDLP-0.2.0-Windows-Setup.msi");
-        assert_eq!(release.msi_url, "https://example.com/setup.msi");
+        assert_eq!(
+            release.msi_url,
+            "https://github.com/sagami121/SagamiDLP/releases/download/v0.2.0/setup.msi"
+        );
         assert_eq!(
             release.sha_url.as_deref(),
-            Some("https://example.com/setup.msi.sha256")
+            Some(
+                "https://github.com/sagami121/SagamiDLP/releases/download/v0.2.0/setup.msi.sha256"
+            )
         );
     }
 
     #[test]
+    fn verifies_release_sha256_checksum() {
+        verify_sha256(
+            b"abc",
+            b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  setup.msi",
+        )
+        .expect("valid checksum should pass");
+        assert!(
+            verify_sha256(
+                b"not abc",
+                b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            )
+            .is_err()
+        );
+        assert!(verify_sha256(b"abc", b"not-a-hash").is_err());
+    }
+
+    #[test]
     fn rejects_release_metadata_without_msi_url() {
-        let error = parse_release_output("TAG=v0.2.0\nMSI_NAME=setup.msi\n")
-            .expect_err("missing MSI_URL should fail");
+        let error = parse_release_json(br#"{"tag_name":"v0.2.0","assets":[{"name":"setup.msi"}]}"#)
+            .expect_err("missing MSI URL should fail");
         assert!(error.to_string().contains("MSI ダウンロード URL"));
     }
 }
