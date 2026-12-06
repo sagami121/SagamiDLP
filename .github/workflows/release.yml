@@ -36,8 +36,10 @@ jobs:
 
           $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
           $pkg = $meta.packages | Select-Object -First 1
-          $bin = $pkg.targets | Where-Object { $_.kind -contains 'bin' } | Select-Object -First 1
-          if (-not $bin) { throw "No binary target found in Cargo.toml" }
+          $bin = $pkg.targets | Where-Object { $_.name -eq 'sagami-youtube-downloader' -and $_.kind -contains 'bin' } | Select-Object -First 1
+          $helper = $pkg.targets | Where-Object { $_.name -eq 'sagami-update-helper' -and $_.kind -contains 'bin' } | Select-Object -First 1
+          if (-not $bin) { throw "Main application binary target not found in Cargo.toml" }
+          if (-not $helper) { throw "Update helper binary target not found in Cargo.toml" }
 
           $cargoVersion = $pkg.version -replace '[-+].*$', ''
           if ($cargoVersion -ne $msiVersion) {
@@ -46,12 +48,16 @@ jobs:
 
           $exeName = "$($bin.name).exe"
           $exePath = Join-Path $meta.target_directory "release\$exeName"
+          $helperName = "$($helper.name).exe"
+          $helperPath = Join-Path $meta.target_directory "release\$helperName"
           $isPre = if ($tag -match '^v\d+\.\d+\.\d+-') { 'true' } else { 'false' }
 
           "tag=$tag"             >> $env:GITHUB_OUTPUT
           "version=$msiVersion"  >> $env:GITHUB_OUTPUT
-          "exe_name=$exeName"    >> $env:GITHUB_OUTPUT
-          "exe_path=$exePath"    >> $env:GITHUB_OUTPUT
+          "exe_name=$exeName"       >> $env:GITHUB_OUTPUT
+          "exe_path=$exePath"       >> $env:GITHUB_OUTPUT
+          "helper_name=$helperName" >> $env:GITHUB_OUTPUT
+          "helper_path=$helperPath" >> $env:GITHUB_OUTPUT
           "prerelease=$isPre"    >> $env:GITHUB_OUTPUT
 
       - name: Prepare yt-dlp and ffmpeg (bin/)
@@ -93,12 +99,16 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $msi = "dist/SagamiDLP-${{ steps.meta.outputs.version }}-Windows-Setup.msi"
+          if (-not (Test-Path -LiteralPath "${{ steps.meta.outputs.exe_path }}")) { throw "Main application executable not found" }
+          if (-not (Test-Path -LiteralPath "${{ steps.meta.outputs.helper_path }}")) { throw "Update helper executable not found" }
           wix build installer/main.wxs `
             -arch x64 `
             -ext WixToolset.UI.wixext `
             -d Version=${{ steps.meta.outputs.version }} `
             -d ExeName=${{ steps.meta.outputs.exe_name }} `
             -d "ExePath=${{ steps.meta.outputs.exe_path }}" `
+            -d HelperName=${{ steps.meta.outputs.helper_name }} `
+            -d "HelperPath=${{ steps.meta.outputs.helper_path }}" `
             -d BinDir=bin `
             -o $msi
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
