@@ -181,6 +181,8 @@ pub struct AppConfig {
     pub output_format: OutputFormat,
     pub audio_quality: AudioQuality,
     pub audio_language: String,
+    pub subtitles_enabled: bool,
+    pub subtitle_language: String,
     pub filename_template: FilenameTemplate,
     pub trim_enabled: bool,
     pub trim_start: String,
@@ -204,6 +206,8 @@ impl Default for AppConfig {
             output_format: OutputFormat::Mp4,
             audio_quality: AudioQuality::default(),
             audio_language: String::new(),
+            subtitles_enabled: false,
+            subtitle_language: String::new(),
             filename_template: FilenameTemplate::Title,
             trim_enabled: false,
             trim_start: "0:00".to_owned(),
@@ -264,6 +268,8 @@ mod tests {
             output_format: OutputFormat::Mp3,
             audio_quality: AudioQuality::Kbps192,
             audio_language: "en".to_owned(),
+            subtitles_enabled: true,
+            subtitle_language: "ak".to_owned(),
             filename_template: FilenameTemplate::ChannelTitle,
             history: vec![HistoryEntry {
                 path: PathBuf::from("clip.mp3"),
@@ -281,6 +287,8 @@ mod tests {
         assert_eq!(parsed.output_format, OutputFormat::Mp3);
         assert_eq!(parsed.audio_quality, AudioQuality::Kbps192);
         assert_eq!(parsed.audio_language, "en");
+        assert!(parsed.subtitles_enabled);
+        assert_eq!(parsed.subtitle_language, "ak");
         assert_eq!(parsed.filename_template, FilenameTemplate::ChannelTitle);
         assert_eq!(parsed.history.len(), 1);
     }
@@ -295,6 +303,8 @@ mod tests {
         assert_eq!(parsed.filename_template, FilenameTemplate::Title);
         assert_eq!(parsed.audio_quality, AudioQuality::Kbps320);
         assert!(parsed.audio_language.is_empty());
+        assert!(!parsed.subtitles_enabled);
+        assert!(parsed.subtitle_language.is_empty());
         assert!(parsed.create_collection_folder);
         assert!(parsed.history.is_empty());
     }

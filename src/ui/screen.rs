@@ -565,6 +565,7 @@ impl DownloaderApp {
                                                     )),
                                             ))
                                             .child(captioned("音声言語", self.audio_language_picker(cx)))
+                                            .child(captioned("字幕", self.subtitle_picker(cx)))
                                             .child(captioned(
                                                 "ファイル名",
                                                 div()
@@ -588,7 +589,7 @@ impl DownloaderApp {
                                     )
                                     .with_animation(anim_id, animation, move |this, delta| {
                                         let progress = if opening { delta } else { 1.0 - delta };
-                                        this.max_h(px(640.0 * progress))
+                                        this.max_h(px(820.0 * progress))
                                             .pt(px(4.0 * progress))
                                             .mt(px(-12.0 * (1.0 - progress)))
                                             .opacity((progress * 1.4).min(1.0))
@@ -722,6 +723,155 @@ impl DownloaderApp {
                 "候補は yt-dlp -F の音声形式から取得します。検出されない場合は自動選択になります。",
                 MUTED,
             ))
+    }
+
+    fn subtitle_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let languages_match_url = self.subtitle_languages_url == self.url.trim();
+        let selected_label = self
+            .subtitle_languages
+            .iter()
+            .filter(|_| languages_match_url)
+            .find(|language| language.code == self.subtitle_language)
+            .map(|language| {
+                let source = match (language.has_manual, language.has_automatic) {
+                    (true, true) => "手動・自動字幕",
+                    (true, false) => "手動字幕",
+                    (false, true) => "自動字幕",
+                    (false, false) => "字幕",
+                };
+                format!("{}（{source}）", language.label)
+            })
+            .unwrap_or_else(|| {
+                if self.subtitle_language.is_empty() {
+                    "言語を選択してください".to_owned()
+                } else {
+                    format!("{}（未検出）", self.subtitle_language)
+                }
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .id("subtitle-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_click(cx.listener(Self::toggle_subtitles))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(section_label("字幕を SRT ファイルで保存"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("手動字幕・自動生成字幕に対応"),
+                            ),
+                    )
+                    .child(toggle_switch(self.subtitles_enabled)),
+            )
+            .when(self.subtitles_enabled, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("subtitle-language-current")
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .h(px(42.0))
+                                .px_3()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .bg(rgb(FIELD))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(HOVER)))
+                                .on_click(cx.listener(Self::toggle_subtitle_language_picker))
+                                .child(div().text_sm().child(selected_label))
+                                .child(div().text_xs().text_color(rgb(MUTED)).child("選択 ▾")),
+                        )
+                        .child(
+                            secondary_button(
+                                "fetch-subtitle-languages",
+                                if self.fetching_subtitle_languages {
+                                    "候補取得中..."
+                                } else {
+                                    "候補を取得"
+                                },
+                            )
+                            .on_click(cx.listener(Self::fetch_subtitle_languages)),
+                        ),
+                )
+                .when(self.subtitle_language_picker_open, |this| {
+                    this.child(
+                        div()
+                            .id("subtitle-language-options")
+                            .flex()
+                            .flex_col()
+                            .max_h(px(180.0))
+                            .overflow_y_scroll()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(FIELD))
+                            .children(
+                                self.subtitle_languages
+                                    .iter()
+                                    .filter(|_| languages_match_url)
+                                    .map(|language| {
+                                        let code = language.code.clone();
+                                        let label = language.label.clone();
+                                        let source =
+                                            match (language.has_manual, language.has_automatic) {
+                                                (true, true) => "手動・自動字幕",
+                                                (true, false) => "手動字幕",
+                                                (false, true) => "自動字幕",
+                                                (false, false) => "字幕",
+                                            };
+                                        let selected = code == self.subtitle_language;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "subtitle-language-{code}"
+                                            )))
+                                            .flex()
+                                            .items_center()
+                                            .h(px(34.0))
+                                            .px_3()
+                                            .when(selected, |this| {
+                                                this.bg(rgb(BLUE)).text_color(rgb(0xFFFFFF))
+                                            })
+                                            .when(!selected, |this| {
+                                                this.text_color(rgb(MUTED))
+                                                    .hover(|style| style.bg(rgb(HOVER)))
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.set_subtitle_language(code.clone(), cx);
+                                                },
+                                            ))
+                                            .child(format!("{label}（{source}）"))
+                                    }),
+                            ),
+                    )
+                })
+            })
+            .when(self.subtitles_enabled, |this| {
+                this.child(hint(
+                    "選択した言語の字幕を動画と同じフォルダに .srt で保存します",
+                    MUTED,
+                ))
+            })
     }
 
     fn segmented(

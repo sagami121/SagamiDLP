@@ -6,7 +6,7 @@ use sagami_youtube_downloader::{
     config::{AppConfig, AudioQuality, FilenameTemplate, HistoryEntry, OutputFormat},
     downloader::{
         self, AudioLanguageOption, DownloadEvent, DownloadRequest, PlaylistProgress,
-        PlaylistSelection, ProgressInfo, RunningDownload,
+        PlaylistSelection, ProgressInfo, RunningDownload, SubtitleLanguageOption,
     },
     error::AppError,
     playlist::{self, PlaylistInfo},
@@ -90,6 +90,12 @@ pub struct DownloaderApp {
     audio_languages_url: String,
     audio_language_picker_open: bool,
     fetching_audio_languages: bool,
+    subtitles_enabled: bool,
+    subtitle_language: String,
+    subtitle_languages: Vec<SubtitleLanguageOption>,
+    subtitle_languages_url: String,
+    subtitle_language_picker_open: bool,
+    fetching_subtitle_languages: bool,
     filename_template: FilenameTemplate,
     advanced_settings_open: bool,
     advanced_settings_closing: bool,
@@ -144,6 +150,12 @@ impl DownloaderApp {
             audio_languages_url: String::new(),
             audio_language_picker_open: false,
             fetching_audio_languages: false,
+            subtitles_enabled: config.subtitles_enabled,
+            subtitle_language: config.subtitle_language.clone(),
+            subtitle_languages: Vec::new(),
+            subtitle_languages_url: String::new(),
+            subtitle_language_picker_open: false,
+            fetching_subtitle_languages: false,
             filename_template: config.filename_template,
             advanced_settings_open: false,
             advanced_settings_closing: false,
@@ -800,6 +812,103 @@ impl DownloaderApp {
         task.detach();
     }
 
+    fn toggle_subtitles(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.subtitles_enabled = !self.subtitles_enabled;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn set_subtitle_language(&mut self, code: String, cx: &mut Context<Self>) {
+        self.subtitle_language = code;
+        self.subtitle_language_picker_open = false;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn toggle_subtitle_language_picker(
+        &mut self,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.subtitle_language_picker_open = !self.subtitle_language_picker_open;
+        cx.notify();
+    }
+
+    fn fetch_subtitle_languages(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.fetching_subtitle_languages {
+            return;
+        }
+        let url = self.url.trim().to_owned();
+        if !downloader::has_http_scheme(&url) {
+            self.set_error("字幕候補を取得する動画URLを入力してください", cx);
+            return;
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        if let Err(error) = downloader::fetch_subtitle_languages(&url, sender) {
+            self.set_error(&error.to_string(), cx);
+            return;
+        }
+        self.fetching_subtitle_languages = true;
+        self.status = "字幕候補を取得中（yt-dlp --list-subs）...".to_owned();
+        self.status_is_error = false;
+        self.error_detail = None;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = loop {
+                match receiver.try_recv() {
+                    Ok(result) => break Some(result),
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(TryRecvError::Disconnected) => break None,
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.fetching_subtitle_languages = false;
+                if this.url.trim() != url {
+                    this.status = "URLが変更されたため、取得した字幕候補を破棄しました".to_owned();
+                    this.status_is_error = false;
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Some(Ok(languages)) => {
+                        let count = languages.len();
+                        this.subtitle_languages = languages;
+                        this.subtitle_languages_url = url;
+                        this.subtitle_language_picker_open = true;
+                        this.status = if count == 0 {
+                            "字幕候補が見つかりませんでした".to_owned()
+                        } else {
+                            format!("{count} 件の字幕言語を検出しました")
+                        };
+                        this.status_is_error = false;
+                        cx.notify();
+                    }
+                    Some(Err(error)) => {
+                        let message = error.to_string();
+                        this.status = message.lines().next().unwrap_or_default().to_owned();
+                        this.status_is_error = true;
+                        this.error_detail = Some(message);
+                        cx.notify();
+                    }
+                    None => this.set_error("字幕候補の取得が予期せず終了しました", cx),
+                }
+            });
+        });
+        task.detach();
+    }
+
     fn set_filename_template(&mut self, label: &'static str, cx: &mut Context<Self>) {
         if let Some(template) = FilenameTemplate::from_label(label) {
             self.filename_template = template;
@@ -868,6 +977,12 @@ impl DownloaderApp {
         }
         if self.fetching_audio_languages {
             return Err("音声言語を取得中です".to_owned());
+        }
+        if self.fetching_subtitle_languages {
+            return Err("字幕候補を取得中です".to_owned());
+        }
+        if self.subtitles_enabled && self.subtitle_language.is_empty() {
+            return Err("字幕を保存するには言語を選択してください".to_owned());
         }
         Ok(trim)
     }
@@ -997,6 +1112,8 @@ impl DownloaderApp {
                 output_format: self.output_format,
                 audio_quality: self.audio_quality,
                 audio_language: &self.audio_language,
+                write_subtitles: self.subtitles_enabled,
+                subtitle_language: &self.subtitle_language,
                 filename_template: self.filename_template,
                 trim: target.trim,
                 playlist: target.playlist,
@@ -1636,6 +1753,8 @@ impl DownloaderApp {
         self.config.output_format = self.output_format;
         self.config.audio_quality = self.audio_quality;
         self.config.audio_language = self.audio_language.clone();
+        self.config.subtitles_enabled = self.subtitles_enabled;
+        self.config.subtitle_language = self.subtitle_language.clone();
         self.config.filename_template = self.filename_template;
         self.config.trim_enabled = self.trimming_enabled;
         self.config.create_collection_folder = self.create_collection_folder;

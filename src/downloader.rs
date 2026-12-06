@@ -49,6 +49,14 @@ pub struct AudioLanguageOption {
     pub label: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtitleLanguageOption {
+    pub code: String,
+    pub label: String,
+    pub has_manual: bool,
+    pub has_automatic: bool,
+}
+
 pub struct RunningDownload {
     pub child: Arc<Mutex<Child>>,
     pub cancel_requested: Arc<AtomicBool>,
@@ -99,6 +107,59 @@ fn terminate_process_tree(child: &mut Child) -> std::io::Result<()> {
 
 pub fn binaries_ready() -> bool {
     find_binary("yt-dlp").is_some() && find_binary("ffmpeg").is_some()
+}
+
+pub fn fetch_subtitle_languages(
+    url: &str,
+    events: Sender<Result<Vec<SubtitleLanguageOption>, AppError>>,
+) -> Result<(), AppError> {
+    let yt_dlp = find_binary("yt-dlp").ok_or(AppError::MissingBinary("yt-dlp.exe"))?;
+    let url = url.to_owned();
+    let mut command = Command::new(yt_dlp);
+    command
+        .args([
+            "--no-warnings",
+            "--no-colors",
+            "--encoding",
+            "utf-8",
+            "--list-subs",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1");
+    for (runtime, path) in detect_js_runtimes() {
+        command.args(["--js-runtimes", &format!("{runtime}:{}", path.display())]);
+    }
+    command.arg(&url);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+
+    let child = command.spawn().map_err(AppError::SpawnDownloader)?;
+    thread::spawn(move || {
+        let result = match child.wait_with_output() {
+            Ok(output) => {
+                let stdout = decode_process_output(&output.stdout);
+                let stderr = decode_process_output(&output.stderr);
+                if output.status.success() {
+                    Ok(parse_subtitle_languages(&format!("{stdout}\n{stderr}")))
+                } else {
+                    Err(AppError::DownloadFailed {
+                        code: output.status.code(),
+                        output: [stdout.trim(), stderr.trim()]
+                            .into_iter()
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    })
+                }
+            }
+            Err(error) => Err(AppError::WaitForDownloader(error)),
+        };
+        let _ = events.send(result);
+    });
+
+    Ok(())
 }
 
 pub fn fetch_audio_languages(
@@ -163,6 +224,8 @@ pub struct DownloadRequest<'a> {
     pub output_format: OutputFormat,
     pub audio_quality: AudioQuality,
     pub audio_language: &'a str,
+    pub write_subtitles: bool,
+    pub subtitle_language: &'a str,
     pub filename_template: FilenameTemplate,
     pub trim: Option<(&'a str, &'a str)>,
     pub playlist: PlaylistSelection<'a>,
@@ -613,6 +676,46 @@ fn normalize_language_code(code: &str) -> Option<&str> {
     }
 }
 
+fn parse_subtitle_languages(output: &str) -> Vec<SubtitleLanguageOption> {
+    let mut languages: Vec<SubtitleLanguageOption> = Vec::new();
+    let mut automatic_section = None;
+    for line in output.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if lower.contains("available automatic captions") {
+            automatic_section = Some(true);
+            continue;
+        }
+        if lower.contains("available subtitles") {
+            automatic_section = Some(false);
+            continue;
+        }
+        let Some(is_automatic) = automatic_section else {
+            continue;
+        };
+        let Some(code) = line.split_whitespace().next() else {
+            continue;
+        };
+        if normalize_language_code(code).is_none() {
+            continue;
+        }
+        let code = code.to_owned();
+        let primary_code = code.split('-').next().unwrap_or(&code);
+        if let Some(language) = languages.iter_mut().find(|language| language.code == code) {
+            language.has_automatic |= is_automatic;
+            language.has_manual |= !is_automatic;
+        } else {
+            languages.push(SubtitleLanguageOption {
+                label: language_name_ja(primary_code),
+                code,
+                has_manual: !is_automatic,
+                has_automatic: is_automatic,
+            });
+        }
+    }
+    languages.sort_by(|left, right| left.label.cmp(&right.label));
+    languages
+}
+
 fn parse_audio_languages(output: &str) -> Vec<AudioLanguageOption> {
     let mut languages: Vec<AudioLanguageOption> = Vec::new();
     for line in output.lines() {
@@ -833,6 +936,21 @@ fn build_args_with_js_runtimes(
         ]);
     }
 
+    if request.write_subtitles
+        && let Some(language) = normalize_language_code(request.subtitle_language)
+    {
+        args.extend([
+            "--write-subs".to_owned(),
+            "--write-auto-subs".to_owned(),
+            "--sub-langs".to_owned(),
+            language.to_owned(),
+            "--sub-format".to_owned(),
+            "best".to_owned(),
+            "--convert-subs".to_owned(),
+            "srt".to_owned(),
+        ]);
+    }
+
     if let Some((start, end)) = request.trim {
         args.extend([
             "--download-sections".to_owned(),
@@ -975,10 +1093,10 @@ use std::os::windows::process::CommandExt;
 mod tests {
     use super::{
         AudioLanguageOption, AudioQuality, DownloadRequest, FilenameTemplate, OutputFormat,
-        PlaylistProgress, PlaylistSelection, build_args, build_args_with_js_runtimes,
-        decode_process_output, find_new_output, has_http_scheme, is_media_file,
-        needs_js_runtime_hint, parse_audio_languages, parse_output_path, parse_playlist_item,
-        parse_progress_info, parse_time,
+        PlaylistProgress, PlaylistSelection, SubtitleLanguageOption, build_args,
+        build_args_with_js_runtimes, decode_process_output, find_new_output, has_http_scheme,
+        is_media_file, needs_js_runtime_hint, parse_audio_languages, parse_output_path,
+        parse_playlist_item, parse_progress_info, parse_subtitle_languages, parse_time,
     };
     use std::{
         collections::HashSet,
@@ -1050,6 +1168,8 @@ mod tests {
                 output_format: OutputFormat::Mp4,
                 audio_quality: AudioQuality::default(),
                 audio_language: "",
+                write_subtitles: false,
+                subtitle_language: "",
                 filename_template: FilenameTemplate::default(),
                 trim: None,
                 playlist: PlaylistSelection::None,
@@ -1103,6 +1223,8 @@ mod tests {
                 output_format: OutputFormat::Mp4,
                 audio_quality: AudioQuality::default(),
                 audio_language: "",
+                write_subtitles: false,
+                subtitle_language: "",
                 filename_template: FilenameTemplate::DateTitle,
                 trim: Some(("0:10", "0:30")),
                 playlist: PlaylistSelection::None,
@@ -1153,6 +1275,8 @@ mod tests {
                     output_format: format,
                     audio_quality: AudioQuality::Kbps256,
                     audio_language: "",
+                    write_subtitles: false,
+                    subtitle_language: "",
                     filename_template: FilenameTemplate::default(),
                     trim: None,
                     playlist: PlaylistSelection::None,
@@ -1203,6 +1327,71 @@ ID EXT RESOLUTION FPS CH | FILESIZE TBR PROTO | VCODEC VBR ACODEC ABR ASR MORE I
     }
 
     #[test]
+    fn builds_subtitle_download_arguments_for_selected_language() {
+        let args = build_args(
+            Some(Path::new("C:\\tools\\ffmpeg.exe")),
+            &DownloadRequest {
+                url: "https://youtu.be/example",
+                folder: Path::new("C:\\Videos"),
+                quality: "1080p",
+                fps: "Any",
+                output_format: OutputFormat::Mp4,
+                audio_quality: AudioQuality::default(),
+                audio_language: "",
+                write_subtitles: true,
+                subtitle_language: "ak",
+                filename_template: FilenameTemplate::default(),
+                trim: None,
+                playlist: PlaylistSelection::None,
+            },
+        );
+
+        assert!(args.iter().any(|arg| arg == "--write-subs"));
+        assert!(args.iter().any(|arg| arg == "--write-auto-subs"));
+        assert!(args.windows(2).any(|pair| pair == ["--sub-langs", "ak"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--convert-subs", "srt"])
+        );
+    }
+
+    #[test]
+    fn parses_manual_and_automatic_subtitle_languages() {
+        let output = "\
+Available subtitles for video:\n\
+Language Name Formats\n\
+en English vtt, ttml\n\
+ak Akan vtt\n\
+Available automatic captions for video:\n\
+Language Name Formats\n\
+ak Akan vtt\n\
+fr French vtt\n";
+        assert_eq!(
+            parse_subtitle_languages(output),
+            vec![
+                SubtitleLanguageOption {
+                    code: "ak".to_owned(),
+                    label: "アカン語".to_owned(),
+                    has_manual: true,
+                    has_automatic: true,
+                },
+                SubtitleLanguageOption {
+                    code: "fr".to_owned(),
+                    label: "フランス語".to_owned(),
+                    has_manual: false,
+                    has_automatic: true,
+                },
+                SubtitleLanguageOption {
+                    code: "en".to_owned(),
+                    label: "英語".to_owned(),
+                    has_manual: true,
+                    has_automatic: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn prefers_requested_audio_language_and_keeps_a_fallback() {
         for output_format in [OutputFormat::Mp4, OutputFormat::Mp3] {
             let args = build_args(
@@ -1215,6 +1404,8 @@ ID EXT RESOLUTION FPS CH | FILESIZE TBR PROTO | VCODEC VBR ACODEC ABR ASR MORE I
                     output_format,
                     audio_quality: AudioQuality::default(),
                     audio_language: "ak",
+                    write_subtitles: false,
+                    subtitle_language: "",
                     filename_template: FilenameTemplate::default(),
                     trim: None,
                     playlist: PlaylistSelection::None,
