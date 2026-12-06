@@ -1,6 +1,6 @@
 use gpui::{
-    ClickEvent, ClipboardItem, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Window, div,
-    prelude::*, px, rgb,
+    ClickEvent, ClipboardItem, Context, KeyDownEvent, PathPromptOptions, Window, div, prelude::*,
+    px, rgb,
 };
 use sagami_youtube_downloader::{
     config::{AppConfig, FilenameTemplate, HistoryEntry, OutputFormat},
@@ -9,11 +9,10 @@ use sagami_youtube_downloader::{
         RunningDownload,
     },
     error::AppError,
-    playlist::{self, PlaylistEntry, PlaylistInfo},
+    playlist::{self, PlaylistInfo},
     update::{self, AppUpdateStatus, ReleaseInfo, UpdateResult},
 };
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{self, TryRecvError},
@@ -21,7 +20,16 @@ use std::{
 };
 
 mod components;
+mod input;
+mod playlist_dialog;
 mod screen;
+
+use input::InputField;
+use input::trim_inserted_text;
+use input::{InputFocusHandles, InputHistories, InputSnapshot};
+#[cfg(test)]
+use input::{InputHistory, MAX_INPUT_HISTORY};
+use playlist_dialog::{PlaylistDialogState, PlaylistSortMode, invert_visible_selection};
 
 const BACKGROUND: u32 = 0x090A0D;
 const CARD: u32 = 0x17191F;
@@ -44,198 +52,6 @@ const RED_BORDER: u32 = 0x6B2229;
 const QUALITY_OPTIONS: [&str; 7] = ["Best", "2160p", "1440p", "1080p", "720p", "480p", "360p"];
 const FPS_OPTIONS: [&str; 4] = ["Any", "60 fps", "30 fps", "24 fps"];
 const MAX_HISTORY: usize = 15;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InputField {
-    Url,
-    TrimStart,
-    TrimEnd,
-    Folder,
-    PlaylistSearch,
-}
-
-const MAX_INPUT_HISTORY: usize = 100;
-
-struct InputFocusHandles {
-    url: FocusHandle,
-    trim_start: FocusHandle,
-    trim_end: FocusHandle,
-    folder: FocusHandle,
-    playlist_search: FocusHandle,
-}
-
-impl InputFocusHandles {
-    fn new(cx: &mut Context<DownloaderApp>) -> Self {
-        Self {
-            url: cx.focus_handle(),
-            trim_start: cx.focus_handle(),
-            trim_end: cx.focus_handle(),
-            folder: cx.focus_handle(),
-            playlist_search: cx.focus_handle(),
-        }
-    }
-
-    fn get(&self, field: InputField) -> &FocusHandle {
-        match field {
-            InputField::Url => &self.url,
-            InputField::TrimStart => &self.trim_start,
-            InputField::TrimEnd => &self.trim_end,
-            InputField::Folder => &self.folder,
-            InputField::PlaylistSearch => &self.playlist_search,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InputSnapshot {
-    text: String,
-    cursor: usize,
-}
-
-#[derive(Default)]
-struct InputHistory {
-    undo: Vec<InputSnapshot>,
-    redo: Vec<InputSnapshot>,
-}
-
-impl InputHistory {
-    fn record(&mut self, text: &str, cursor: usize) {
-        if self
-            .undo
-            .last()
-            .is_some_and(|last| last.text == text && last.cursor == cursor)
-        {
-            self.redo.clear();
-            return;
-        }
-        self.undo.push(InputSnapshot {
-            text: text.to_owned(),
-            cursor,
-        });
-        if self.undo.len() > MAX_INPUT_HISTORY {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
-    }
-
-    fn undo(&mut self, current_text: &str, current_cursor: usize) -> Option<InputSnapshot> {
-        let prev = self.undo.pop()?;
-        self.redo.push(InputSnapshot {
-            text: current_text.to_owned(),
-            cursor: current_cursor,
-        });
-        Some(prev)
-    }
-
-    fn redo(&mut self, current_text: &str, current_cursor: usize) -> Option<InputSnapshot> {
-        let next = self.redo.pop()?;
-        self.undo.push(InputSnapshot {
-            text: current_text.to_owned(),
-            cursor: current_cursor,
-        });
-        Some(next)
-    }
-}
-
-#[derive(Default)]
-struct InputHistories {
-    url: InputHistory,
-    trim_start: InputHistory,
-    trim_end: InputHistory,
-    folder: InputHistory,
-    playlist_search: InputHistory,
-}
-
-impl InputHistories {
-    fn get_mut(&mut self, field: InputField) -> &mut InputHistory {
-        match field {
-            InputField::Url => &mut self.url,
-            InputField::TrimStart => &mut self.trim_start,
-            InputField::TrimEnd => &mut self.trim_end,
-            InputField::Folder => &mut self.folder,
-            InputField::PlaylistSearch => &mut self.playlist_search,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PlaylistSortMode {
-    Default,
-    Latest,
-    Popular,
-    Oldest,
-}
-
-impl PlaylistSortMode {
-    pub(super) const ALL: [(Self, &'static str); 4] = [
-        (Self::Default, "元の順"),
-        (Self::Latest, "最新順"),
-        (Self::Popular, "人気順"),
-        (Self::Oldest, "古い順"),
-    ];
-}
-
-pub(super) struct PlaylistDialogState {
-    pub(super) info: PlaylistInfo,
-    pub(super) selected: HashSet<usize>,
-    pub(super) sort_mode: PlaylistSortMode,
-}
-
-impl PlaylistDialogState {
-    fn new(info: PlaylistInfo) -> Self {
-        Self {
-            info,
-            selected: HashSet::new(),
-            sort_mode: PlaylistSortMode::Default,
-        }
-    }
-
-    pub(super) fn visible_entries(&self, query: &str) -> Vec<&PlaylistEntry> {
-        let query = query.trim().to_ascii_lowercase();
-        let mut items: Vec<&PlaylistEntry> = self
-            .info
-            .entries
-            .iter()
-            .filter(|entry| query.is_empty() || entry.title.to_ascii_lowercase().contains(&query))
-            .collect();
-
-        match self.sort_mode {
-            PlaylistSortMode::Default => {}
-            PlaylistSortMode::Latest => {
-                let has_date = items.iter().any(|entry| !entry.upload_date.is_empty());
-                if has_date {
-                    items.sort_by(|a, b| {
-                        b.upload_date
-                            .cmp(&a.upload_date)
-                            .then_with(|| a.index.cmp(&b.index))
-                    });
-                } else if !self.info.is_channel {
-                    items.reverse();
-                }
-            }
-            PlaylistSortMode::Popular => {
-                items.sort_by(|a, b| {
-                    b.view_count
-                        .cmp(&a.view_count)
-                        .then_with(|| a.index.cmp(&b.index))
-                });
-            }
-            PlaylistSortMode::Oldest => {
-                let has_date = items.iter().any(|entry| !entry.upload_date.is_empty());
-                if has_date {
-                    items.sort_by(|a, b| {
-                        a.upload_date
-                            .cmp(&b.upload_date)
-                            .then_with(|| a.index.cmp(&b.index))
-                    });
-                } else if self.info.is_channel {
-                    items.reverse();
-                }
-            }
-        }
-        items
-    }
-}
 
 pub(super) struct LastDownloadOutput {
     pub(super) path: PathBuf,
@@ -290,6 +106,7 @@ pub struct DownloaderApp {
     status: String,
     status_is_error: bool,
     error_detail: Option<String>,
+    error_detail_open: bool,
     last_output: Option<LastDownloadOutput>,
     active_download_is_collection: bool,
     download_started_at: Option<Instant>,
@@ -338,6 +155,7 @@ impl DownloaderApp {
             },
             status_is_error: !binaries_ready,
             error_detail: None,
+            error_detail_open: false,
             last_output: None,
             active_download_is_collection: false,
             download_started_at: None,
@@ -438,6 +256,7 @@ impl DownloaderApp {
     }
 
     fn type_into(&mut self, field: InputField, text: &str, cx: &mut Context<Self>) {
+        let text = trim_inserted_text(field, text);
         if text.is_empty() && !(self.selecting_all && !self.field_value(field).is_empty()) {
             self.selecting_all = false;
             return;
@@ -1282,7 +1101,28 @@ impl DownloaderApp {
             return;
         }
         self.startup_check_started = true;
+        self.check_clipboard_for_url(cx);
         self.start_app_update_check(true, window, cx);
+    }
+
+    pub(super) fn check_clipboard_for_url(&mut self, cx: &mut Context<Self>) {
+        if !self.url.is_empty() {
+            return;
+        }
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let trimmed = text.trim();
+            if downloader::has_http_scheme(trimmed)
+                && (playlist::is_collection_url(trimmed)
+                    || trimmed.contains("youtube.com/")
+                    || trimmed.contains("youtu.be/"))
+            {
+                self.url = trimmed.to_owned();
+                self.cursor = self.url.len();
+                self.status = "クリップボードのURLを自動入力しました".to_owned();
+                self.status_is_error = false;
+                cx.notify();
+            }
+        }
     }
 
     fn update_app(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1489,6 +1329,33 @@ impl DownloaderApp {
         }
     }
 
+    fn copy_error_log(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(detail) = &self.error_detail {
+            cx.write_to_clipboard(ClipboardItem::new_string(detail.clone()));
+            self.status = "エラーログをコピーしました".to_owned();
+            self.status_is_error = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn invert_playlist_selection(
+        &mut self,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.playlist_search.clone();
+        if let Some(dialog) = &mut self.playlist_dialog {
+            let visible_indices: Vec<usize> = dialog
+                .visible_entries(&query)
+                .into_iter()
+                .map(|entry| entry.index)
+                .collect();
+            invert_visible_selection(&mut dialog.selected, visible_indices);
+            cx.notify();
+        }
+    }
+
     pub(super) fn clear_all_playlist_entries(
         &mut self,
         _: &ClickEvent,
@@ -1501,7 +1368,7 @@ impl DownloaderApp {
         }
     }
 
-    pub(super) fn set_playlist_sort(&mut self, mode: PlaylistSortMode, cx: &mut Context<Self>) {
+    fn set_playlist_sort(&mut self, mode: PlaylistSortMode, cx: &mut Context<Self>) {
         if let Some(dialog) = &mut self.playlist_dialog {
             dialog.sort_mode = mode;
             cx.notify();
