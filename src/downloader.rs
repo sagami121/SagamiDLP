@@ -63,7 +63,17 @@ fn terminate_process_tree(child: &mut Child) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         let pid = child.id().to_string();
-        let mut command = Command::new("taskkill");
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let taskkill_path = PathBuf::from(system_root)
+            .join("System32")
+            .join("taskkill.exe");
+        let executable = if taskkill_path.is_file() {
+            taskkill_path.to_string_lossy().into_owned()
+        } else {
+            "taskkill".to_string()
+        };
+
+        let mut command = Command::new(&executable);
         command
             .args(["/PID", &pid, "/T", "/F"])
             .stdout(Stdio::null())
@@ -72,6 +82,9 @@ fn terminate_process_tree(child: &mut Child) -> std::io::Result<()> {
         if let Ok(status) = command.status()
             && status.success()
         {
+            return Ok(());
+        }
+        if child.try_wait()?.is_some() {
             return Ok(());
         }
     }
