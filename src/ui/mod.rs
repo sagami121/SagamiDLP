@@ -1,6 +1,7 @@
 use gpui::{
-    ClickEvent, ClipboardItem, Context, KeyDownEvent, PathPromptOptions, SharedString, Window, div,
-    prelude::*, px, rgb,
+    ClickEvent, ClipboardItem, Context, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, SharedString, TextRun, Window, canvas, div, prelude::*, px,
+    rgb,
 };
 use sagami_dlp_i18n::{Language, translate};
 use sagami_youtube_downloader::{
@@ -14,8 +15,10 @@ use sagami_youtube_downloader::{
     update::{self, AppUpdateStatus, ReleaseInfo, UpdateResult},
 };
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     process::Command,
+    rc::Rc,
     sync::mpsc::{self, TryRecvError},
     time::{Duration, Instant},
 };
@@ -27,7 +30,9 @@ mod screen;
 
 use input::InputField;
 use input::trim_inserted_text;
-use input::{InputFocusHandles, InputHistories, InputSnapshot};
+use input::{
+    InputFocusHandles, InputHistories, InputLayoutStates, InputSnapshot, SharedInputLayoutStates,
+};
 #[cfg(test)]
 use input::{InputHistory, MAX_INPUT_HISTORY};
 use playlist_dialog::{PlaylistDialogState, PlaylistSortMode, invert_visible_selection};
@@ -105,7 +110,10 @@ pub struct DownloaderApp {
     advanced_settings_anim_seq: usize,
     active_input: Option<InputField>,
     cursor: usize,
+    selection_anchor: Option<usize>,
     selecting_all: bool,
+    is_mouse_selecting: bool,
+    input_layout_states: SharedInputLayoutStates,
     binaries_ready: bool,
     downloading: bool,
     fetching_playlist: bool,
@@ -176,7 +184,10 @@ impl DownloaderApp {
             config,
             active_input: None,
             cursor: 0,
+            selection_anchor: None,
             selecting_all: false,
+            is_mouse_selecting: false,
+            input_layout_states: Rc::new(RefCell::new(InputLayoutStates::default())),
             binaries_ready,
             downloading: false,
             fetching_playlist: false,
@@ -259,6 +270,7 @@ impl DownloaderApp {
         let cursor = snapshot.cursor.min(snapshot.text.len());
         *self.field_value_mut(field) = snapshot.text;
         self.cursor = cursor;
+        self.selection_anchor = None;
         self.selecting_all = false;
         self.persist_if_needed(field);
         cx.notify();
@@ -291,25 +303,109 @@ impl DownloaderApp {
     fn focus_input(&mut self, field: InputField, window: &mut Window, cx: &mut Context<Self>) {
         self.active_input = Some(field);
         self.cursor = self.field_value(field).len();
+        self.selection_anchor = None;
         self.selecting_all = false;
+        self.is_mouse_selecting = false;
         window.focus(self.input_focus_handles.get(field));
         cx.notify();
     }
 
-    fn type_into(&mut self, field: InputField, text: &str, cx: &mut Context<Self>) {
-        let text = trim_inserted_text(field, text);
-        if text.is_empty() && !(self.selecting_all && !self.field_value(field).is_empty()) {
-            self.selecting_all = false;
-            return;
-        }
-        self.record_undo(field);
-        let selecting_all = self.selecting_all;
-        let mut cursor = self.cursor;
+    fn selection_range(&self, field: InputField) -> Option<std::ops::Range<usize>> {
+        input::selection_range(
+            self.field_value(field).len(),
+            self.cursor,
+            self.selection_anchor,
+            self.selecting_all,
+        )
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection_anchor = None;
         self.selecting_all = false;
+        self.is_mouse_selecting = false;
+    }
+
+    fn index_for_mouse_position(
+        &self,
+        field: InputField,
+        position: gpui::Point<gpui::Pixels>,
+    ) -> usize {
+        let states = self.input_layout_states.borrow();
+        let layout = states.get(field).borrow();
+        let (Some(bounds), Some(line)) = (layout.bounds, layout.line.clone()) else {
+            return self.cursor;
+        };
+        if position.y < bounds.top() {
+            return 0;
+        }
+        if position.y > bounds.bottom() {
+            return self.field_value(field).len();
+        }
+        line.closest_index_for_x(position.x - bounds.left())
+            .min(self.field_value(field).len())
+    }
+
+    fn on_input_mouse_down(
+        &mut self,
+        field: InputField,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_input = Some(field);
+        self.selecting_all = false;
+        window.focus(self.input_focus_handles.get(field));
+        let index = self.index_for_mouse_position(field, event.position);
+        if event.modifiers.shift {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor);
+            }
+        } else {
+            self.selection_anchor = Some(index);
+        }
+        self.cursor = index;
+        self.is_mouse_selecting = true;
+        cx.notify();
+    }
+
+    fn on_input_mouse_move(
+        &mut self,
+        field: InputField,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_input == Some(field) && self.is_mouse_selecting {
+            self.cursor = self.index_for_mouse_position(field, event.position);
+            cx.notify();
+        }
+    }
+
+    fn on_input_mouse_up(
+        &mut self,
+        _field: InputField,
+        _: &MouseUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_mouse_selecting {
+            self.is_mouse_selecting = false;
+            if self.selection_anchor == Some(self.cursor) {
+                self.clear_selection();
+            }
+            cx.notify();
+        }
+    }
+
+    fn replace_selected_text(&mut self, field: InputField, text: &str, cx: &mut Context<Self>) {
+        let range = self.selection_range(field);
+        self.record_undo(field);
+        let mut cursor = self.cursor;
+        self.clear_selection();
         let value = self.field_value_mut(field);
-        if selecting_all {
-            value.clear();
-            cursor = 0;
+        if let Some(range) = range {
+            cursor = range.start;
+            value.replace_range(range, "");
         }
         cursor = cursor.min(value.len());
         while !value.is_char_boundary(cursor) {
@@ -319,6 +415,15 @@ impl DownloaderApp {
         self.cursor = cursor + text.len();
         self.persist_if_needed(field);
         cx.notify();
+    }
+
+    fn type_into(&mut self, field: InputField, text: &str, cx: &mut Context<Self>) {
+        let text = trim_inserted_text(field, text);
+        if text.is_empty() && self.selection_range(field).is_none() {
+            self.clear_selection();
+            return;
+        }
+        self.replace_selected_text(field, text, cx);
     }
 
     fn handle_key(
@@ -335,27 +440,24 @@ impl DownloaderApp {
         let key = event.keystroke.key.as_str();
         let ctrl_only = event.keystroke.modifiers.control && !event.keystroke.modifiers.alt;
         if ctrl_only && key.eq_ignore_ascii_case("a") {
+            self.selection_anchor = None;
             self.selecting_all = true;
+            self.cursor = self.field_value(field).len();
             cx.notify();
             return;
         }
         if ctrl_only && key.eq_ignore_ascii_case("c") {
             let value = self.field_value(field);
-            if self.selecting_all || !value.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
+            if let Some(range) = self.selection_range(field) {
+                cx.write_to_clipboard(ClipboardItem::new_string(value[range].to_owned()));
             }
             return;
         }
         if ctrl_only && key.eq_ignore_ascii_case("x") {
             let value = self.field_value(field);
-            if self.selecting_all && !value.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
-                self.record_undo(field);
-                self.field_value_mut(field).clear();
-                self.cursor = 0;
-                self.selecting_all = false;
-                self.persist_if_needed(field);
-                cx.notify();
+            if let Some(range) = self.selection_range(field) {
+                cx.write_to_clipboard(ClipboardItem::new_string(value[range].to_owned()));
+                self.replace_selected_text(field, "", cx);
             }
             return;
         }
@@ -386,7 +488,7 @@ impl DownloaderApp {
             }
             "escape" => {
                 self.active_input = None;
-                self.selecting_all = false;
+                self.clear_selection();
                 cx.notify();
             }
             "tab" => {
@@ -395,80 +497,117 @@ impl DownloaderApp {
                 self.focus_input(order[(position + 1) % order.len()], window, cx);
             }
             "backspace" => {
-                let selecting_all = self.selecting_all;
-                let mut cursor = self.cursor;
-                let can_delete = if selecting_all {
-                    !self.field_value(field).is_empty()
+                if self.selection_range(field).is_some() {
+                    self.replace_selected_text(field, "", cx);
                 } else {
-                    cursor > 0 && !self.field_value(field).is_empty()
-                };
-                if can_delete {
-                    self.record_undo(field);
-                }
-                self.selecting_all = false;
-                let value = self.field_value_mut(field);
-                if selecting_all {
-                    value.clear();
-                    cursor = 0;
-                } else if cursor > 0 {
+                    let mut cursor = self.cursor;
+                    if cursor > 0 && !self.field_value(field).is_empty() {
+                        self.record_undo(field);
+                    }
+                    self.clear_selection();
+                    let value = self.field_value_mut(field);
                     let start = value[..cursor]
                         .char_indices()
                         .last()
                         .map_or(0, |(index, _)| index);
-                    value.replace_range(start..cursor, "");
-                    cursor = start;
+                    if start < cursor {
+                        value.replace_range(start..cursor, "");
+                        cursor = start;
+                    }
+                    self.cursor = cursor;
+                    self.persist_if_needed(field);
+                    cx.notify();
                 }
-                self.cursor = cursor;
-                self.persist_if_needed(field);
-                cx.notify();
             }
             "delete" => {
-                let selecting_all = self.selecting_all;
-                let cursor = self.cursor;
-                let can_delete = if selecting_all {
-                    !self.field_value(field).is_empty()
+                if self.selection_range(field).is_some() {
+                    self.replace_selected_text(field, "", cx);
                 } else {
-                    cursor < self.field_value(field).len()
-                };
-                if can_delete {
-                    self.record_undo(field);
+                    let cursor = self.cursor;
+                    if cursor < self.field_value(field).len() {
+                        self.record_undo(field);
+                    }
+                    self.clear_selection();
+                    let value = self.field_value_mut(field);
+                    if cursor < value.len() {
+                        let end = cursor + value[cursor..].chars().next().map_or(0, char::len_utf8);
+                        value.replace_range(cursor..end, "");
+                    }
+                    self.persist_if_needed(field);
+                    cx.notify();
                 }
-                self.selecting_all = false;
-                let value = self.field_value_mut(field);
-                if selecting_all {
-                    value.clear();
-                    self.cursor = 0;
-                } else if cursor < value.len() {
-                    let end = cursor + value[cursor..].chars().next().map_or(0, char::len_utf8);
-                    value.replace_range(cursor..end, "");
-                }
-                self.persist_if_needed(field);
-                cx.notify();
             }
             "left" => {
-                let value = self.field_value(field);
-                self.cursor = value[..self.cursor.min(value.len())]
-                    .char_indices()
-                    .last()
-                    .map_or(0, |(index, _)| index);
-                self.selecting_all = false;
+                let value = self.field_value(field).to_owned();
+                if event.keystroke.modifiers.shift {
+                    if self.selecting_all {
+                        self.selection_anchor = Some(self.field_value(field).len());
+                        self.selecting_all = false;
+                    } else if self.selection_anchor.is_none() {
+                        self.selection_anchor = Some(self.cursor);
+                    }
+                    self.cursor = value[..self.cursor.min(value.len())]
+                        .char_indices()
+                        .last()
+                        .map_or(0, |(index, _)| index);
+                } else if let Some(range) = self.selection_range(field) {
+                    self.cursor = range.start;
+                    self.clear_selection();
+                } else {
+                    self.cursor = value[..self.cursor.min(value.len())]
+                        .char_indices()
+                        .last()
+                        .map_or(0, |(index, _)| index);
+                    self.clear_selection();
+                }
                 cx.notify();
             }
             "right" => {
-                let value = self.field_value(field);
+                let value = self.field_value(field).to_owned();
                 let cursor = self.cursor.min(value.len());
-                self.cursor = cursor + value[cursor..].chars().next().map_or(0, char::len_utf8);
-                self.selecting_all = false;
+                if event.keystroke.modifiers.shift {
+                    if self.selecting_all {
+                        self.selection_anchor = Some(0);
+                        self.selecting_all = false;
+                    } else if self.selection_anchor.is_none() {
+                        self.selection_anchor = Some(self.cursor);
+                    }
+                    self.cursor = cursor + value[cursor..].chars().next().map_or(0, char::len_utf8);
+                } else if let Some(range) = self.selection_range(field) {
+                    self.cursor = range.end;
+                    self.clear_selection();
+                } else {
+                    self.cursor = cursor + value[cursor..].chars().next().map_or(0, char::len_utf8);
+                    self.clear_selection();
+                }
                 cx.notify();
             }
             "home" => {
+                if event.keystroke.modifiers.shift {
+                    if self.selecting_all {
+                        self.selection_anchor = Some(self.field_value(field).len());
+                        self.selecting_all = false;
+                    } else if self.selection_anchor.is_none() {
+                        self.selection_anchor = Some(self.cursor);
+                    }
+                } else {
+                    self.clear_selection();
+                }
                 self.cursor = 0;
-                self.selecting_all = false;
                 cx.notify();
             }
             "end" => {
+                if event.keystroke.modifiers.shift {
+                    if self.selecting_all {
+                        self.selection_anchor = Some(0);
+                        self.selecting_all = false;
+                    } else if self.selection_anchor.is_none() {
+                        self.selection_anchor = Some(self.cursor);
+                    }
+                } else {
+                    self.clear_selection();
+                }
                 self.cursor = self.field_value(field).len();
-                self.selecting_all = false;
                 cx.notify();
             }
             _ => {
@@ -500,41 +639,88 @@ impl DownloaderApp {
             cursor -= 1;
         }
 
-        let content = if active && self.selecting_all && !value.is_empty() {
-            div()
-                .bg(rgb(SELECTION))
-                .child(value.to_owned())
-                .into_any_element()
-        } else if active {
-            div()
-                .flex()
-                .items_center()
-                .child(value[..cursor].to_owned())
-                .child(div().w(px(1.5)).h(px(18.0)).bg(rgb(BLUE)))
-                .child(value[cursor..].to_owned())
-                .when(value.is_empty(), |this| {
-                    this.child(div().text_color(rgb(MUTED)).child(placeholder.clone()))
-                })
-                .into_any_element()
-        } else if value.is_empty() {
-            div()
-                .text_color(rgb(MUTED))
-                .child(placeholder)
-                .into_any_element()
+        let display_text = if value.is_empty() && (!active || !placeholder.is_empty()) {
+            placeholder.to_string()
         } else {
-            div().child(value.to_owned()).into_any_element()
+            value.to_owned()
         };
-        let content = if field == InputField::Url {
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(content)
-                .into_any_element()
+        let selection = if active {
+            input::selection_range(
+                value.len(),
+                cursor,
+                self.selection_anchor,
+                self.selecting_all,
+            )
         } else {
-            content
+            None
         };
+        let value_len = value.len();
+        let value_is_empty = value.is_empty();
+        let layout_states = self.input_layout_states.clone();
+        let content = canvas(
+            {
+                let display_text = display_text.clone();
+                move |_bounds, window, _cx| {
+                    let style = window.text_style();
+                    let font_size = style.font_size.to_pixels(window.rem_size());
+                    let run = TextRun {
+                        len: display_text.len(),
+                        font: style.font(),
+                        color: if value_is_empty {
+                            gpui::hsla(0.0, 0.0, 0.65, 1.0)
+                        } else {
+                            style.color
+                        },
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    window
+                        .text_system()
+                        .shape_line(display_text.into(), font_size, &[run], None)
+                }
+            },
+            move |bounds, line, window, cx| {
+                {
+                    let states = layout_states.borrow();
+                    let mut layout = states.get(field).borrow_mut();
+                    layout.bounds = Some(bounds);
+                    layout.line = Some(line.clone());
+                }
+                if let Some(range) = selection.clone() {
+                    window.paint_quad(gpui::fill(
+                        gpui::Bounds::from_corners(
+                            gpui::point(
+                                bounds.left() + line.x_for_index(range.start),
+                                bounds.top(),
+                            ),
+                            gpui::point(
+                                bounds.left() + line.x_for_index(range.end),
+                                bounds.bottom(),
+                            ),
+                        ),
+                        gpui::rgb(SELECTION),
+                    ));
+                } else if active && !value_is_empty {
+                    window.paint_quad(gpui::fill(
+                        gpui::Bounds::new(
+                            gpui::point(
+                                bounds.left() + line.x_for_index(cursor.min(value_len)),
+                                bounds.top(),
+                            ),
+                            gpui::size(px(1.5), bounds.bottom() - bounds.top()),
+                        ),
+                        gpui::rgb(BLUE),
+                    ));
+                }
+                line.paint(bounds.origin, window.line_height(), window, cx)
+                    .unwrap();
+            },
+        )
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(18.0))
+        .overflow_hidden();
 
         div()
             .id(match field {
@@ -566,8 +752,26 @@ impl DownloaderApp {
             .cursor_text()
             .when(enabled, |this| {
                 this.track_focus(self.input_focus_handles.get(field))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.focus_input(field, window, cx)),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event, window, cx| {
+                            this.on_input_mouse_down(field, event, window, cx)
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event, window, cx| {
+                        this.on_input_mouse_move(field, event, window, cx)
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, event, window, cx| {
+                            this.on_input_mouse_up(field, event, window, cx)
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(move |this, event, window, cx| {
+                            this.on_input_mouse_up(field, event, window, cx)
+                        }),
                     )
                     .on_key_down(cx.listener(move |this, event, window, cx| {
                         this.handle_key(field, event, window, cx)
@@ -605,6 +809,7 @@ impl DownloaderApp {
                 self.url = pasted;
                 self.cursor = self.url.len();
                 self.active_input = Some(InputField::Url);
+                self.selection_anchor = None;
                 self.selecting_all = false;
                 window.focus(self.input_focus_handles.get(InputField::Url));
                 self.status = "URLを貼り付けました".to_owned();
@@ -624,6 +829,7 @@ impl DownloaderApp {
         }
         self.url.clear();
         self.cursor = 0;
+        self.selection_anchor = None;
         self.selecting_all = false;
         cx.notify();
     }

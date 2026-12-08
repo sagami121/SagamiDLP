@@ -1,5 +1,8 @@
+use gpui::{Bounds, Pixels, ShapedLine};
 use gpui::{Context, FocusHandle};
+use std::cell::RefCell;
 use std::fmt::Debug;
+use std::rc::Rc;
 
 pub(super) const MAX_INPUT_HISTORY: usize = 100;
 
@@ -55,6 +58,51 @@ pub(super) struct InputSnapshot {
     pub(super) text: String,
     pub(super) cursor: usize,
 }
+
+pub(super) fn selection_range(
+    text_len: usize,
+    cursor: usize,
+    selection_anchor: Option<usize>,
+    selecting_all: bool,
+) -> Option<std::ops::Range<usize>> {
+    if selecting_all && text_len > 0 {
+        return Some(0..text_len);
+    }
+
+    let anchor = selection_anchor?;
+    let start = anchor.min(cursor).min(text_len);
+    let end = anchor.max(cursor).min(text_len);
+    (start < end).then_some(start..end)
+}
+
+#[derive(Default)]
+pub(super) struct InputLayout {
+    pub(super) bounds: Option<Bounds<Pixels>>,
+    pub(super) line: Option<ShapedLine>,
+}
+
+#[derive(Default)]
+pub(super) struct InputLayoutStates {
+    url: RefCell<InputLayout>,
+    trim_start: RefCell<InputLayout>,
+    trim_end: RefCell<InputLayout>,
+    folder: RefCell<InputLayout>,
+    playlist_search: RefCell<InputLayout>,
+}
+
+impl InputLayoutStates {
+    pub(super) fn get(&self, field: InputField) -> &RefCell<InputLayout> {
+        match field {
+            InputField::Url => &self.url,
+            InputField::TrimStart => &self.trim_start,
+            InputField::TrimEnd => &self.trim_end,
+            InputField::Folder => &self.folder,
+            InputField::PlaylistSearch => &self.playlist_search,
+        }
+    }
+}
+
+pub(super) type SharedInputLayoutStates = Rc<RefCell<InputLayoutStates>>;
 
 #[derive(Default)]
 pub(super) struct InputHistory {
@@ -132,7 +180,7 @@ impl InputHistories {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputField, trim_inserted_text};
+    use super::{InputField, selection_range, trim_inserted_text};
 
     #[test]
     fn trims_surrounding_whitespace_from_pasted_urls() {
@@ -140,5 +188,13 @@ mod tests {
             trim_inserted_text(InputField::Url, "  https://youtu.be/example\r\n"),
             "https://youtu.be/example"
         );
+    }
+
+    #[test]
+    fn builds_partial_selection_ranges_in_both_directions() {
+        assert_eq!(selection_range(10, 7, Some(3), false), Some(3..7));
+        assert_eq!(selection_range(10, 3, Some(7), false), Some(3..7));
+        assert_eq!(selection_range(10, 7, None, false), None);
+        assert_eq!(selection_range(10, 5, None, true), Some(0..10));
     }
 }
