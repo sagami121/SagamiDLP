@@ -78,7 +78,7 @@
 
 ```powershell
 git clone https://github.com/sagami121/SagamiDLP.git
-cd Sagami-Youtube-Downloader
+cd SagamiDLP
 
 # bin/ に yt-dlp.exe と ffmpeg.exe を配置してから
 cargo run --release
